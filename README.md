@@ -207,7 +207,7 @@ apply_bypass **只处理**登记表中 `rls_enabled = 1` 的表（不扫描项�
 | 5 | 表 / 视图 IAM 策略 | 每张表 / 视图 | 指定项目的每张表 / 视图 |
 | 6 | 第 3–5 处出现的 Group | **展开一层**：直接成员中的 user / SA 列出；成员中的 Group 只列组名（嵌套组，不再展开） | 同左 |
 
-第 3–5 处**列出全部授权对象，不看角色**（只有 Browser、Job User、Metadata Viewer 等读不到数据的也列出），带条件的授权同样列出。非具体账号也写入 CSV：`domain:`（类型 `domain`）、`allUsers` / `allAuthenticatedUsers`（`public`）、`principal://` / `principalSet://`（`federated`）、`deleted:`（`deleted`，已删除账号残留的授权）。数据集 ACL 的 `projectOwners` / `projectWriters` / `projectReaders` 特殊组跳过（就是项目 IAM 中的 Owner / Editor / Viewer，第 3 处已列出）。
+第 3–5 处**列出全部授权对象，不看角色**（只有 Browser、Job User、Metadata Viewer 等读不到数据的也列出），带条件的授权同样列出（数据集 ACL 用 `accessPolicyVersion=3` 读取，`source` 标「（带条件）」）。非具体账号也写入 CSV：`domain:`（类型 `domain`）、`allUsers` / `allAuthenticatedUsers`（`public`）、`principal://` / `principalSet://`（`federated`）、`deleted:`（`deleted`，已删除账号残留的授权）。数据集 ACL 的 `projectOwners` / `projectWriters` / `projectReaders` 特殊组跳过（就是项目 IAM 中的 Owner / Editor / Viewer，第 3 处已列出）。
 
 **授权视图 / 数据集 / 例程**（只提示）：数据集 ACL 中授权了其它项目的视图 / 数据集 / 例程读取本数据集时，能查询它们的人也能间接读到数据；这些项目不在本次扫描范围内时打印 `[NOTE]` 列出，需要的话把它们加入 `--projects` 重跑。
 
@@ -449,11 +449,12 @@ python grant_table_viewer.py --groups groups.csv --datasets trip-prod.dw --apply
 | 角色 | 判断 |
 |---|---|
 | 预定义角色（Data Viewer / Data Editor / Data Owner / BigQuery Admin 等）、自定义角色 | 读取角色定义的权限列表（每个角色只读一次）。Job User、Metadata Viewer、BigQuery User 等**不列** |
-| 读不到定义的自定义角色（如已删除、执行账号无 `iam.roles.get`） | 按「能读」处理（宁可多列），`[WARN]` 提示，不影响退出码。结尾汇总会指出其中几个是 403（多半缺组织层 Security Reviewer；测试环境实测缺它时同一张表多列了 9 个主体） |
+| **已删除**（删除后 7 天内仍可读到，`deleted = true`）或**不存在**（404）的自定义角色 | **不算**：绑定到它的授权不生效（7 天内恢复会重新生效）；`[NOTE]` 提示，其成员不列入 |
+| **读不到定义**的自定义角色（403 无权读取，多半缺 `iam.roles.get`；或限流重试用尽等其它原因） | 按「能读」处理（宁可多列），`[WARN]` 提示，`source` 末尾标「（角色定义读不到，按能读列出）」，不影响退出码。测试环境实测：缺组织层 Security Reviewer 时同一张表多列了 9 个主体 |
 | 基本角色 Owner / Editor / Viewer | 按「能读」处理：IAM 权限里没有 getData，但数据集 ACL 默认带特殊组 `projectOwners` / `projectWriters` / `projectReaders`，借此能读表。**数据集手工删掉了这些特殊组时会多列** |
 | 数据集旧式 ACL 的 READER / WRITER / OWNER | 等同 Data Viewer / Data Editor / Data Owner |
 
-带条件的授权同样列出，`source` 标「（带条件）」（**不判断条件是否成立**）。非具体账号照样写入：`domain` / `public` / `federated` / `deleted`（同 list_principals）。
+带条件的授权同样列出，`source` 标「（带条件）」（**不判断条件是否成立**）；数据集 ACL 用 REST `datasets.get?accessPolicyVersion=3` 读取，否则 BigQuery 会把带条件的条目返回为 `<角色>_withcond_<hash>`（万一仍读到这种写法，脚本会还原成原始角色并标注）。非具体账号照样写入：`domain` / `public` / `federated` / `deleted`（同 list_principals）。
 
 **Group**：授权中出现的 Group 展开一层——直接成员中的 user / SA 列出，`source` 注明经由哪个 Group 以及**该 Group 在这张表上的权限来源**；成员中的 Group 只列组名（嵌套组，不再展开）；Group 本身也单独成行。
 **展不开的 Group 一律只提示、不影响退出码**（不论原因：外部域、已删除、执行账号没有「群组 → 读取」权限、Cloud Identity API 未启用、限流重试用尽等）：照样写入 CSV，`source` 末尾注明「未展开：原因」，结尾按原因分类汇总。
@@ -484,7 +485,9 @@ trip-prod.ods.orders,trip-prod.mart.v_orders,authorizedView,数据集 ACL trip-p
 | 读取表 IAM / 数据集 ACL / 项目或上级 IAM / getAncestry 失败 | `[ERROR]`，其余层与其余表照常写入，退出码 1 |
 | Group 展不开、自定义角色读不到定义 | `[NOTE]` / `[WARN]`，退出码 0 |
 
-**不评估**：IAM 条件是否成立；IAM 拒绝策略（deny policy）与主体访问边界；表上已有的行级规则（能读 ≠ 能看到全部行）；授权视图 / 数据集 / 例程的读者。
+**结尾汇总**（有才打印）：`[NOTE] N 个角色已删除 / 不存在（其成员未列入）`；`[WARN] N 个角色无权读取（HTTP 403；…多半缺少组织层 Security Reviewer）`；`[WARN] N 个角色因其它原因读不到定义`；`[NOTE] N 个 Group 未展开：<原因> n`。
+
+**不评估**：IAM 条件是否成立；IAM 拒绝策略（deny policy）与主体访问边界；表上已有的行级规则（能读 ≠ 能看到全部行）；授权视图 / 数据集 / 例程的读者；Analytics Hub 链接数据集的订阅者。
 
 **运行者权限**（只读）：组织层 **Browser**、**Security Reviewer**、**BigQuery Metadata Viewer**；quota 项目启用 `cloudresourcemanager`、`iam`、`bigquery`、`cloudidentity` 并有 **Service Usage Consumer**；可选 Workspace「群组 → 读取」（展开 Group）。
 

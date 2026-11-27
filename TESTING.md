@@ -1,12 +1,12 @@
 # 测试
 
 > 最新一次完整测试：2026-10-22；2026-10-23 新增的用例单独运行，全部通过。
-> 2026-11-27 新增 list_table_readers：本地用例（单体 + 功能 + 稳定性）全部重跑 947 / 947 通过；新增系统测试 tr01–tr05 单独运行通过（本次只在 Python 3.13 上运行）。**五类测试全部 100% 通过。**
+> 2026-11-27 新增 list_table_readers；同日按独立审查修复 R-02 / R-05（并加 R-07 标注）：本地用例（单体 + 功能 + 稳定性）全部重跑 962 / 962 通过；系统测试 tr01–tr07 单独运行通过（本次只在 Python 3.13 上运行）。
 
 | 类别 | 位置 | 数量 | 结果 | 环境 |
 |---|---|---|---|---|
-| 1 单体测试 | `tests/unit/` | 884 | ✅ 884 / 884 | 本地（FakeWorld 模拟 BigQuery / IAM / Cloud Identity；Cloud Identity 部分另用 HttpMockSequence 模拟真实响应） |
-| 2 系统测试 | `tests/integration/test_e2e.py`、`test_z_abnormal.py`、`test_z_shared_bypass.py`、`test_z_grant_viewer.py`、`test_z_table_readers.py` | 57 | ✅ 57 / 57（全套约 24 分钟；r08、s01–s06、g01–g05、tr01–tr05 单独运行） | 真实 GCP（Argolis 测试组织） |
+| 1 单体测试 | `tests/unit/` | 899 | ✅ 899 / 899 | 本地（FakeWorld 模拟 BigQuery / IAM / Cloud Identity；Cloud Identity 部分另用 HttpMockSequence 模拟真实响应） |
+| 2 系统测试 | `tests/integration/test_e2e.py`、`test_z_abnormal.py`、`test_z_shared_bypass.py`、`test_z_grant_viewer.py`、`test_z_table_readers.py` | 59 | ✅ 59 / 59（全套约 24 分钟；r08、s01–s06、g01–g05、tr01–tr07 单独运行） | 真实 GCP（Argolis 测试组织） |
 | 3 功能测试 | `tests/functional/test_requirements.py` | 35 | ✅ 35 / 35 | 本地；每条需求另有对应的系统测试用例 |
 | 4 性能测试 | `tests/perf/run_perf.py`、`simulate.py` | 1000 表 × 500 新增 × 100 存量 | ✅ 全部步骤成功，0 重试、0 错误 | 真实 GCP + 本地模拟 |
 | 5 稳定性测试 | `tests/stability/test_stability.py`、`tests/integration/test_zz_stability.py` | 28 + 4 | ✅ 32 / 32 | 本地 + 真实 GCP |
@@ -41,7 +41,7 @@ python tests/perf/simulate.py --tables 1000 --new 500 --existing 100
 
 ---
 
-## 1. 单体测试（884）
+## 1. 单体测试（899）
 
 用 `tests/unit/fakes.py` 中的 FakeWorld 模拟 GCP（表、规则、授权对象、登记表 / 条件表 / 映射表、IAM、账号目录、Group），直接调用四个脚本的 `main()`，断言退出码、日志、生成的 DDL 与最终规则状态。
 
@@ -52,7 +52,7 @@ python tests/perf/simulate.py --tables 1000 --new 500 --existing 100
 | `test_abnormal_cases.py` | 130 | 异常系：参数误用、注入（表名、Group 邮箱、映射表、条件表列名与 sa 值、CSV 公式）、脏数据、部分失败隔离、并发一致性 |
 | `test_bypass_registry.py` | 51 | apply_bypass 只看登记表：目标 = `rls_enabled = 1` 的全部表（不扫描项目 / 数据集）、`[SCAN]` 汇总、表名格式不对 / 冲突 `[WARN]` + `[SKIP]`、登记的表不存在 `[SKIP]`、登记了视图 `[ERROR]`、登记表不可用 |
 | `test_copilot_group.py` | 59 | apply_copilot Group 级别：每表一条规则、精确 DDL（每个子查询带 `c.status = 1`）、多维度 AND、只有 status = 1 的行生效（0 / NULL / 其它值不生效）、缺 status 列 / 类型不对 → 退出码 2 零变更、`[NOTE]` 总行数与生效行数、新增账号无需重跑、改映射 REPLACE、400 条上限、sa 校验（只看 status = 1） |
-| `test_list_principals.py` | 86 | list_principals：**列出全部主体、不看角色**（读不到数据的角色、自定义角色、非具体账号也列出）；无授权 SA、待删除项目的 SA（成功 / 拒绝）、账号目录的 user 与 Group、多层文件夹、条件授权、服务代理、读取失败报错；`--projects` 读上级文件夹 / 组织策略（多层、读取失败、去重、无上级）；**Group 只展开一层、嵌套组只列组名**；展不开的 Group（外部域 `[NOTE]` / 本域 `[ERROR]`、辅助域名、跑脚本账号域名）；`source` 列；范围外授权视图 `[NOTE]`；**扫描期间表被删除（读表 IAM 返回 404）→ `[NOTE]` 跳过、退出码 0、其余照常；403 / 400 / 5xx 及其它位置的 404 仍 `[ERROR]`** |
+| `test_list_principals.py` | 87 | list_principals：**列出全部主体、不看角色**（读不到数据的角色、自定义角色、非具体账号也列出）；无授权 SA、待删除项目的 SA（成功 / 拒绝）、账号目录的 user 与 Group、多层文件夹、条件授权、服务代理、读取失败报错；`--projects` 读上级文件夹 / 组织策略（多层、读取失败、去重、无上级）；**Group 只展开一层、嵌套组只列组名**；展不开的 Group（外部域 `[NOTE]` / 本域 `[ERROR]`、辅助域名、跑脚本账号域名）；`source` 列；范围外授权视图 `[NOTE]`；**扫描期间表被删除（读表 IAM 返回 404）→ `[NOTE]` 跳过、退出码 0、其余照常；403 / 400 / 5xx 及其它位置的 404 仍 `[ERROR]`**；数据集 ACL 带条件的条目 `source` 写成「角色（带条件）」 |
 | `test_gate_removal.py` | 31 | 已去掉的「闸门」：只提示不拦截；旧参数被拒 |
 | `test_scripts.py` | 35 | 四个脚本的主流程 |
 | `test_normal_cases.py` | 28 | 正常系：每条设计决定一个用例，含第 1 → 4 → 8 → 9 步端到端流程 |
@@ -63,9 +63,9 @@ python tests/perf/simulate.py --tables 1000 --new 500 --existing 100
 | `test_gcp_ops.py` | 14 | 重试分类、404 判定、限速、挂载后验证（扮演失败立即失败）、getAncestry 解析、组织信息（customer ID、主域名） |
 | `test_shared_bypass.py` | 67 | apply_bypass `--principals` / `--policy-name`：前缀必填（不带前缀、`domain:`、`allUsers`、注入字符、类型与邮箱不符、同邮箱两种类型、空列表 → 退出码 2 且零 API 调用）、规则名后缀校验、与 `--group` 二选一、`.csv` 输入；一条规则含全部主体、顺序不同 NOOP、增减主体 REPLACE 并列出将新增 / 将移除、与 `--group` 规则共存、撞名按完整名单覆盖、user / SA / Group 不存在第一张表即停止；rollback `--principals` 只去掉指定主体（`[REMOVE]`，保留原过滤条件）、去光才删除、与 `--policy-names` 取交集、剩余授权对象无法重建 → `[ERROR]` 不动、DDL 失败报告 |
 | `test_grant_table_viewer.py` | 32 | grant_table_viewer：`--groups` 校验（带前缀 / SA / 格式不对 / 为空 → 退出码 2 且零 API 调用）、范围必填、`.csv` 与去重、数据集 / 项目展开；演练不写入、执行后重跑全部 NOOP、只加缺少的 Group、其它角色与成员保留、写入的策略保持 v1；表不存在 `[SKIP]`、读 / 写失败 `[ERROR]` 其余照常；并发冲突（409）重新读取后重试、用尽报错；Group 不存在第一张表即停止；HTTP 报错只打印正文（不打印服务端堆栈）；运行日志 |
-| `test_list_table_readers.py` | 55 | list_table_readers：四层授权（组织 / 文件夹 / 项目 IAM、数据集 ACL、表 IAM）各自生效与来源顺序；只列含 getData 的角色（Job User、Metadata Viewer、不含 getData 的自定义角色不列）；自定义角色按权限判断、读不到定义按能读 + `[WARN]`（只提示一次；403 时提示缺 Security Reviewer）；基本角色不查定义；旧式 READER / WRITER / OWNER；带条件标注；Group 展开一层、成员带该组来源、嵌套组只列组名、同一 Group 只展开一次、嵌套组来源不串入；**展不开的 Group（403 / 404 / API 未启用 / 429 / 5xx / 其它）一律 `[NOTE]`、退出码 0、按原因汇总**；非具体账号；授权视图 / 数据集 / 例程单独成行；每个资源只读一次；表 / 数据集不存在 `[SKIP]`、各层读取失败 `[ERROR]` 其余照常；参数错误退出码 2 且零 API 调用；`.csv` 输入去重；BOM / 列 / 排序 / 不截断 / 公式注入；只读；运行日志 |
+| `test_list_table_readers.py` | 69 | list_table_readers：四层授权各自生效与来源顺序；只列含 getData 的角色；自定义角色按权限判断——**已删除（deleted）/ 不存在（404）不列 + `[NOTE]`、7 天内恢复后重新列出**，403 / 其它错误按能读列出 + `[WARN]` + `source` 标「角色定义读不到，按能读列出」、结尾三行汇总；基本角色不查定义；旧式 READER / WRITER / OWNER；**数据集 ACL 条件授权（REST v3 形状）：带条件的 Data Viewer 列出并标注且无任何警告、带条件的 Metadata Viewer 不列；严格格式的 `_withcond_<hex>` 残留还原并标注，不符合格式的按「无法判断」列出、绝不当作不存在**；真实 `dataset_access_entries` 解析 REST 响应（`accessPolicyVersion=3`、8 种类型、未知字段跳过）与 `role_definition` 解析 `deleted`；Group 展开一层、成员带该组来源、嵌套组只列组名、只展开一次；展不开的 Group 一律 `[NOTE]`、退出码 0、按原因汇总；非具体账号；授权视图 / 数据集 / 例程；每个资源只读一次；`[SKIP]` / `[ERROR]` 隔离；参数错误零 API 调用；CSV 格式与注入防护；只读；运行日志 |
 
-## 2. 系统测试（57，真实 GCP）
+## 2. 系统测试（59，真实 GCP）
 
 `conftest.py` 在测试项目中准备：业务表（含列名不同、分区表、映射到不存在的列、映射表里没有、登记为未开启、没有 bypass 的表；每张 9 行，含 HK / SG / US × mobile 数据）、条件表 / 映射表 / 登记表（条件表有 `status` 列，另有一行 `status = 0` 的停用行；条件表、映射表、登记表自身、备用映射表都登记为 `rls_enabled = 0`；映射表 / 登记表中另有一张实际不存在的 `dropped_t`）、7 个测试 SA（存量读 / 写、通过数据集 ACL 授权、Copilot A / B / N / M）、4 个 Group（ReadOnly、Writable、ACL、Copilot）及其权限。然后按方案文档顺序运行四个脚本，并**以各账号身份实际查表**验证可见性。
 
@@ -81,7 +81,7 @@ python tests/perf/simulate.py --tables 1000 --new 500 --existing 100
 | r01–r07 | 登记表里的视图不支持 RLS 且被隔离、视图误配进映射表、条件表脏数据（大小写 / 前缀 / 组邮箱 / 乱码 / 特殊列名）、大小写修正后无需重跑、user 执行账号、不可扮演的 `--verify-sa` 立即失败、错误的 gcloud 账号、rollback 不存在的数据集 / 表 |
 | r08 | list_principals 扫描时**真实地**在列出表之后删掉一张表 → 真实 BigQuery 返回 404 → `[NOTE] 表已不存在（扫描期间被删除），跳过`、退出码 0、无 `[ERROR]`、其余主体照常写入 CSV |
 | s01–s06 | `test_z_shared_bypass.py`：`--principals` 用 `.csv` 输入 Group + 2 个 SA → 每张表一条共享规则、授权对象正好 3 个，两个 SA 只靠它就看到全部；重跑 NOOP（顺序不同）；去掉一个 SA → REPLACE、日志「将移除」、该 SA 立刻 0 行；名单里有不存在的 user / SA → 第一张表即停止、退出码 2、零变更（BigQuery 原文 `User … does not exist` / `Service account … does not exist`）；参数错误；**50 个主体写进一条规则成功**；rollback `--principals` 只从两条共享规则里去掉该 SA（`[REMOVE]`），其余主体照常可见；`--policy-names` 整条删除 |
-| tr01–tr05 | `test_z_table_readers.py`：独立数据集 `rls_it_readers`，在四层上构造授权后对照 CSV——表 IAM 的 dataViewer、**含 getData 的项目级自定义角色**列出，**不含 getData 的自定义角色**、数据集 ACL 的 Metadata Viewer、项目上只有 Job User 的 SA 不列；数据集 ACL 旧式 WRITER、`domain`；执行账号的项目 Owner；授权视图单独成行；ACL 里的 Group 展开一层（成员 source 带「该组：数据集 ACL …: READER」），新建 Group 嵌套另一个 Group（嵌套组两条来源都列出）；表不存在 / 数据集不存在 `[SKIP]`、退出码 1；读到组织 IAM（`[ANCESTOR]`） |
+| tr01–tr07 | `test_z_table_readers.py`：独立数据集 `rls_it_readers`，在四层上构造授权后对照 CSV——表 IAM 的 dataViewer、**含 getData 的项目级自定义角色**列出，**不含 getData 的自定义角色**、数据集 ACL 的 Metadata Viewer、项目上只有 Job User 的 SA 不列；数据集 ACL 旧式 WRITER、`domain`；执行账号的项目 Owner；授权视图单独成行；ACL 里的 Group 展开一层（成员 source 带「该组：数据集 ACL …: READER」），新建 Group 嵌套另一个 Group（嵌套组两条来源都列出）；表不存在 / 数据集不存在 `[SKIP]`、退出码 1；读到组织 IAM（`[ANCESTOR]`）；**tr06：用 REST `accessPolicyVersion=3` 写入两条带条件的数据集授权——带条件的 Data Viewer 列出并标「（带条件）」（实测 BigQuery 在 v3 响应里把它规范成旧式名 `READER`），带条件的 Metadata Viewer 不列，全程不出现 `_withcond_`；tr07：表 IAM 绑定到一个随后被软删除的自定义角色——该 SA 不列，`[NOTE] … 已删除`** |
 | g01–g05 | `test_z_grant_viewer.py`：Group（成员为对数据集没有读权限的 SA）授权前查表 403，`--apply` 后能读到全部行；表上原有的其它角色授权保留；重跑 NOOP；`--datasets` 只给缺少的表授权；Group 不存在 → 第一张表即停止、退出码 2、零变更（BigQuery 原文 `IAM setPolicy failed for Table …: Group … does not exist.`）；表不存在 `[SKIP]`、参数错误退出码 2；已有部分 Group 时只加缺少的 |
 
 ## 3. 功能测试（35：客户需求逐条映射）
@@ -180,6 +180,9 @@ python tests/perf/simulate.py --tables 1000 --new 500 --existing 100
 
 | 问题 | 发现方式 | 处理 |
 |---|---|---|
+| **R-02**：数据集 ACL 中带 IAM 条件的条目，用 google-cloud-bigquery 的 `get_dataset()`（不带 `accessPolicyVersion=3`）读取时被返回为 `roles/bigquery.dataViewer_withcond_<hash>` 且没有 condition → 标不出「（带条件）」、误报「读不到角色」、带条件的 Metadata Viewer 被多列。单体测试没发现，因为 Fake 按作者假设的形状（原始角色 + 条件标记）建模，与真实 API 不符 | 独立审查（真实 BigQuery 探针） | 改用 REST `datasets.get?accessPolicyVersion=3`（list_principals 共用）；严格匹配 `_withcond_<hex>` 的残留还原成原始角色并标注，不符合格式的按「无法判断」列出；Fake 改为真实 REST 形状并加用例；系统测试 tr06 |
+| **R-05**：软删除的自定义角色读定义返回 200 + `deleted: true` + 权限列表，被当成正常角色；彻底删除后返回 404，被当成「读不到、宁可多列」。两种情况下 IAM 中绑定到它的授权都不生效 → 多列 | 独立审查 | `deleted` / 404 → 不算能读 + `[NOTE]`；403 / 其它错误仍按能读列出并在 `source` 标注（R-07）；结尾汇总分三行；系统测试 tr07 |
+| 最小权限核实：用只有 RUNBOOK 0.2 权限的测试 SA（`rlsit-perm-probe`，临时授予组织层 Browser、Security Reviewer、BigQuery Metadata Viewer）运行 | 手工（审查者建议） | `accessPolicyVersion=3` 没有额外 403；组织级自定义角色全部读得到（0 个 403 `[WARN]`）；带条件的条目标注正确；已删除角色 `[NOTE]`；退出码 0。该 SA 没有 Workspace「群组 → 读取」，Group 全部未展开、只 `[NOTE]`（预期）。跑完已撤销这 3 个组织角色 |
 | Argolis 测试组织里有 9 个组织级自定义角色（`latchkey_*`、`wiz_security_role`、`dfir` 等），测试执行账号（组织管理员，**没有** Security Reviewer）读角色定义一律 403 → 按设计「宁可多列」，这些角色的成员全部当作读者：同一张表列出 **25** 个主体 | 系统测试 tr01 的运行日志 | 临时给执行账号授予组织层 Security Reviewer 后重跑：0 个 `[WARN]`、**16** 个主体（多列的 9 个消失），随后撤销该授权。脚本结尾的 `[WARN]` 汇总现在会指出其中几个是 403，并提示「执行账号多半缺少组织层 Security Reviewer（iam.roles.get），这些角色的成员可能多列」；RUNBOOK 0.2 第 3 条已要求该角色 |
 
 ## 测试中发现并修复的问题（2026-10-23，grant_table_viewer）
@@ -204,4 +207,4 @@ python tests/perf/simulate.py --tables 1000 --new 500 --existing 100
 - 账号目录只在超级管理员身份下实测；其它 Workspace 管理员角色只按文档推断。
 - 不给 `--gcloud-account` 且没有 gcloud 登录、回退 application-default 凭证的路径只做了单体测试。
 - list_principals 在 10 万张表规模下的耗时为按单表延迟推算（约 1.5 小时），未实测。
-- list_table_readers：带 IAM 条件的数据集 ACL 条目、文件夹层授权、读不到的外部域 Group 只做了单体测试（tr01 的运行日志中实际出现了 Argolis 组织 IAM 里读不到的外部 Group，处理正确，但未写成断言）；大规模耗时未实测（每张表一次表 IAM，按限速推算 1000 张约 1 分钟）。
+- list_table_readers：文件夹层授权、读不到的外部域 Group 只做了单体测试（tr01 的运行日志中实际出现了 Argolis 组织 IAM 里读不到的外部 Group，处理正确，但未写成断言）；大规模耗时未实测（每张表一次表 IAM，按限速推算 1000 张约 1 分钟）。

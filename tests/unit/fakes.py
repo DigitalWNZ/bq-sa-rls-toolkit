@@ -75,6 +75,8 @@ class FakeWorld:
         self.group_errors = {}    # group email -> 展开时抛出的异常（模拟 API 未启用、限流重试用尽等）
         # list_table_readers：角色定义（角色 -> 权限集合；没有登记的角色读取时报 404）
         self.roles = {k: set(v) for k, v in DEFAULT_ROLES.items()}
+        self.deleted_roles = set()        # 软删除的自定义角色（读定义仍返回权限，deleted = True）
+        self.role_errors = {}             # 角色 -> 读定义时抛出的异常（模拟 403 等）
         self.fail_resources = set()   # "sa:p" / "iam:projects/p" / "datasets:p" / "acl:p.d" / "tables:p.d" / "table_iam:p.d.t" / "crm:folders/1" / "customer:1"
         self.not_found_resources = set()   # 同上的键：抛真实的 HttpError 404（如表在列出之后被删除）
         # copilot
@@ -361,9 +363,8 @@ def install(monkeypatch, world, script_module=None):
         return sorted(k for k in world.datasets if k.split(".")[0] == project)
 
     def dataset_access(ctx, d):
-        guard(f"acl:{d}")
-        world.hit("dataset_acl")
-        return list(world.dataset_acl.get(d, []))
+        """与真实实现一致：同 dataset_access_entries（四项）。"""
+        return dataset_access_entries(ctx, d)
 
     def dataset_tables(ctx, d):
         guard(f"tables:{d}")
@@ -423,17 +424,24 @@ def install(monkeypatch, world, script_module=None):
         return [(e.lower(), t) for e, t in items]
 
     def dataset_access_entries(ctx, d):
-        """[(role, entity_type, entity_id, 是否带条件)]；world.dataset_acl 中的 3 元组视为不带条件。"""
+        """
+        与真实实现（REST datasets.get?accessPolicyVersion=3）返回的形状一致：[(role, entity_type, entity_id, 是否带条件)]，
+        带条件的条目为原始角色名 + True。world.dataset_acl 中的 3 元组视为不带条件；
+        要模拟「未带 v3 读取时的残留」，直接在 world 里写 role = '<角色>_withcond_<hex>'。
+        """
         guard(f"acl:{d}")
         world.hit("dataset_acl")
         return [tuple(e) if len(e) == 4 else (*e, False) for e in world.dataset_acl.get(d, [])]
 
-    def role_permissions(ctx, role):
+    def role_definition(ctx, role):
+        """(权限集合, 是否已删除)；没有登记的角色报 404；world.deleted_roles 中的角色 deleted = True（权限照常返回）。"""
         guard(f"role:{role}")
         world.hit("role")
+        if role in world.role_errors:
+            raise world.role_errors[role]
         if role not in world.roles:
             raise http_error(404, f"Role {role} not found")
-        return set(world.roles[role])
+        return set(world.roles[role]), role in world.deleted_roles
 
     def directory_groups(ctx, customer):
         guard(f"dir_groups:{customer}")
@@ -448,5 +456,5 @@ def install(monkeypatch, world, script_module=None):
                      ("table_iam_bindings", table_iam_bindings), ("group_members_typed", group_members_typed),
                      ("directory_groups", directory_groups), ("table_iam_policy", table_iam_policy),
                      ("set_table_iam_policy", set_table_iam_policy),
-                     ("dataset_access_entries", dataset_access_entries), ("role_permissions", role_permissions)):
+                     ("dataset_access_entries", dataset_access_entries), ("role_definition", role_definition)):
         monkeypatch.setattr(ops, name, fn)

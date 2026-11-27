@@ -667,23 +667,39 @@ def project_datasets(ctx, project):
     return [f"{project}.{d.dataset_id}" for d in ctx.bq.list_datasets(project=project)]
 
 
-def dataset_access(ctx, dataset):
-    """数据集 ACL -> [(role, entity_type, entity_id)]（role 为 READER / WRITER / OWNER 或 roles/...）。"""
-    p, d = core.parse_dataset(dataset)
-    return [(e.role, e.entity_type, e.entity_id) for e in ctx.bq.get_dataset(f"{p}.{d}").access_entries]
+# 数据集 ACL 条目中表示授权对象的键（REST access[] 每项除 role / condition 外恰有其一）
+_ACL_ENTITY_KEYS = ("userByEmail", "groupByEmail", "iamMember", "domain", "specialGroup", "view", "routine", "dataset")
 
 
 def dataset_access_entries(ctx, dataset):
-    """数据集 ACL -> [(role, entity_type, entity_id, 是否带条件)]（list_table_readers 用；带 IAM 条件的条目标出）。"""
-    p, d = core.parse_dataset(dataset)
-    return [(e.role, e.entity_type, e.entity_id, bool(getattr(e, "condition", None)))
-            for e in ctx.bq.get_dataset(f"{p}.{d}").access_entries]
-
-
-def role_permissions(ctx, role):
     """
-    角色包含的权限（list_table_readers 用）：预定义 / 基本角色 roles/...；
+    数据集 ACL -> [(role, entity_type, entity_id, 是否带条件)]（list_principals、list_table_readers 共用）。
+    用 REST datasets.get?accessPolicyVersion=3 读取：带 IAM 条件的条目返回原始角色名 + condition。
+    不带该参数（如 google-cloud-bigquery 的 get_dataset()）时，BigQuery 把带条件的条目返回为
+    「<角色>_withcond_<hash>」且没有 condition（2026-11-27 独立审查实测，见 TESTING）。
+    role 为 READER / WRITER / OWNER 或 roles/...；view / routine / dataset 的 entity_id 为字典。
+    """
+    p, d = core.parse_dataset(dataset)
+    resp = execute_with_backoff(ctx.bqapi.datasets().get(projectId=p, datasetId=d, accessPolicyVersion=3),
+                                desc=f"dataset get {dataset}")
+    out = []
+    for a in resp.get("access", []):
+        etype = next((k for k in _ACL_ENTITY_KEYS if k in a), None)
+        if etype:                                       # 不认识的字段（将来新增的类型）跳过
+            out.append((a.get("role"), etype, a[etype], bool(a.get("condition"))))
+    return out
+
+
+def dataset_access(ctx, dataset):
+    """list_principals 用：同 dataset_access_entries。"""
+    return dataset_access_entries(ctx, dataset)
+
+
+def role_definition(ctx, role):
+    """
+    角色定义 -> (包含的权限集合, 是否已删除)（list_table_readers 用）。预定义 / 基本角色 roles/...；
     自定义角色 organizations/<id>/roles/<x>、projects/<p>/roles/<x>（需要 iam.roles.get，组织层 Security Reviewer 已含）。
+    自定义角色删除后 7 天内仍可读到（deleted = true，绑定到它的授权不生效）；之后返回 404。
     """
     iam = ctx._build("iam", "v1")
     if role.startswith("organizations/"):
@@ -692,7 +708,8 @@ def role_permissions(ctx, role):
         req = iam.projects().roles().get(name=role)
     else:
         req = iam.roles().get(name=role)
-    return set(execute_with_backoff(req, desc=f"get role {role}").get("includedPermissions", []))
+    r = execute_with_backoff(req, desc=f"get role {role}")
+    return set(r.get("includedPermissions", [])), bool(r.get("deleted"))
 
 
 def dataset_tables(ctx, dataset):

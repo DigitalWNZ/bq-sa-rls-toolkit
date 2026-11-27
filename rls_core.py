@@ -266,6 +266,18 @@ def binding_members(bindings, where):
     return out
 
 
+# 不带 accessPolicyVersion=3 读数据集 ACL 时，带条件的条目角色名为「<角色>_withcond_<十六进制哈希>」。
+# 只认末尾的十六进制哈希（严格匹配，避免误剥真名里含 _withcond_ 的自定义角色）
+_WITHCOND_RE = re.compile(r"^(.+)_withcond_[0-9a-f]+$")
+WITHCOND_MARK = "_withcond_"
+
+
+def split_withcond(role):
+    """'roles/x_withcond_9b1e…' -> ('roles/x', True)；不匹配（含 None）-> (role, False)。"""
+    m = _WITHCOND_RE.match(role or "")
+    return (m.group(1), True) if m else (role, False)
+
+
 def _acl_entity(etype, eid):
     """数据集 ACL 的一个授权对象 -> (值, 类型)；不是主体（特殊组 projectOwners 等、视图 / 例程 / 数据集）返回 None。"""
     if not isinstance(eid, str) or not eid.strip():
@@ -286,16 +298,19 @@ def _acl_entity(etype, eid):
 
 def acl_members(entries, where):
     """
-    数据集 ACL 条目 [(role, entity_type, entity_id)] -> [(值, 类型, 来源)]；不看角色，全部纳入。
+    数据集 ACL 条目 [(role, entity_type, entity_id[, 是否带条件])] -> [(值, 类型, 来源)]；不看角色，全部纳入。
+    带条件的条目（条件标记，或角色名残留 _withcond_<hash>）来源加「（带条件）」。
     userByEmail -> user / SA；groupByEmail -> group；iamMember 按前缀；domain -> domain；
     specialGroup allAuthenticatedUsers -> public；projectOwners / projectWriters / projectReaders 跳过
     （它们就是项目 IAM 中的 Owner / Editor / Viewer，第 3 处已列出）；授权视图 / 例程 / 数据集不是主体，跳过。
     """
     out = []
-    for role, etype, eid in entries:
+    for role, etype, eid, *rest in entries:
         c = _acl_entity(etype, eid)
         if c:
-            out.append((c[0], c[1], f"{where}: {role or '?'}"))
+            base, suffixed = split_withcond(role)
+            cond = suffixed or bool(rest and rest[0])
+            out.append((c[0], c[1], f"{where}: {base or '?'}" + ("（带条件）" if cond else "")))
     return out
 
 
@@ -308,7 +323,7 @@ def authorized_refs(entries):
       dataset -> {"dataset": {"projectId", "datasetId"}, "targetTypes": [...]}
     """
     out = []
-    for _, etype, eid in entries:
+    for _, etype, eid, *_rest in entries:
         if not isinstance(eid, dict):
             continue
         if etype == "view":
@@ -422,21 +437,22 @@ def dataset_role_name(role):
     return LEGACY_DATASET_ROLES.get(role, role) if role else role
 
 
-def _reader_source(where, role, conditional):
-    return f"{where}: {role or '?'}" + ("（带条件）" if conditional else "")
+def _reader_source(where, role, conditional, note=None):
+    return f"{where}: {role or '?'}" + ("（带条件）" if conditional else "") + (f"（{note}）" if note else "")
 
 
-def reader_binding_members(bindings, where, role_ok):
+def reader_binding_members(bindings, where, role_ok, role_note=None):
     """
     IAM 策略 bindings -> [(值, 类型, 来源)]，只取 role_ok(role) 为真的绑定（角色含 getData）。
     来源形如「项目 IAM trip-prod: roles/viewer」；带条件的绑定同样纳入并加「（带条件）」（不判断条件是否成立）。
+    role_note(role) 返回非空时附在来源末尾（如「（角色定义读不到，按能读列出）」）。
     """
     out = []
     for bd in bindings:
         role = bd.get("role")
         if not role or not role_ok(role):
             continue
-        src = _reader_source(where, role, bd.get("condition"))
+        src = _reader_source(where, role, bd.get("condition"), role_note and role_note(role))
         for m in bd.get("members", []):
             c = classify_member(m)
             if c:
@@ -444,19 +460,22 @@ def reader_binding_members(bindings, where, role_ok):
     return out
 
 
-def reader_acl_members(entries, where, role_ok):
+def reader_acl_members(entries, where, role_ok, role_note=None):
     """
     数据集 ACL 条目 [(role, entity_type, entity_id, 是否带条件)] -> [(值, 类型, 来源)]，只取角色含 getData 的条目。
     旧式 READER / WRITER / OWNER 先换成对应的预定义角色再判断；来源里保留 ACL 中的原始写法（如 READER）。
     特殊组 projectOwners / projectWriters / projectReaders 跳过（对应的人已通过 IAM 中的基本角色计入）。
+    角色名残留 _withcond_<hash>（未用 accessPolicyVersion=3 读取时）先还原成原始角色再判断，并标「（带条件）」。
     """
     out = []
     for role, etype, eid, conditional in entries:
-        if not role or not role_ok(dataset_role_name(role)):
+        base, suffixed = split_withcond(role)
+        name = dataset_role_name(base)
+        if not base or not role_ok(name):
             continue
         c = _acl_entity(etype, eid)
         if c:
-            out.append((c[0], c[1], _reader_source(where, role, conditional)))
+            out.append((c[0], c[1], _reader_source(where, base, conditional or suffixed, role_note and role_note(name))))
     return out
 
 

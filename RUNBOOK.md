@@ -85,7 +85,9 @@ python list_table_readers.py --tables tables.csv -o readers.csv
   - `…（带条件）`：带 IAM 条件的授权，脚本不判断条件是否成立，需人工核对。
 - **Group 只展开一层**：嵌套组只列组名（`（嵌套组，未展开）`），需要时客户自行核对组员。
 - **展不开的 Group 只提示、不影响退出码**：`source` 末尾「未展开：原因」。结尾 `[NOTE] N 个 Group 未展开：…` 汇总行要看一眼——原因是「Cloud Identity API 未在 quota 项目启用…」时，说明 0.2 第 1 条没做；大量「无权读取或不存在」且都是本公司域名的组时，多半缺 0.2 第 2 条的 Groups → Read。修正后重跑。
-- `[WARN] 读不到角色 … 的定义`：该自定义角色已按「能读」列出（宁可多列），可在 Console 中核对。结尾汇总若写「其中 N 个是无权读取（HTTP 403）」，多半是缺 0.2 第 3 条的 **Security Reviewer**（含 `iam.roles.get`）——测试环境实测：缺它时组织级自定义角色全部 403，同一张表多列了 9 个主体；补上后重跑即可。
+- `[WARN] 读不到角色 … 的定义`：该自定义角色已按「能读」列出（宁可多列），这些行的 `source` 末尾标「（角色定义读不到，按能读列出）」，可在 Excel 中按这句筛出来核对。结尾汇总「N 个角色无权读取（HTTP 403）」一行，多半是缺 0.2 第 3 条的 **Security Reviewer**（含 `iam.roles.get`）——测试环境实测：缺它时组织级自定义角色全部 403，同一张表多列了 9 个主体；补上后重跑即可。
+- `[NOTE] 角色 … 已删除 / 不存在`：绑定到这个自定义角色的授权不生效，其成员没有列入（已删除的角色 7 天内恢复会重新生效，届时重跑）。
+- **`source` 只有 `roles/viewer` / `roles/editor` / `roles/owner` 的行**：基本角色靠数据集 ACL 的特殊组（`projectReaders` / `projectWriters` / `projectOwners`）才能读表，脚本一律列出。请核对该数据集是否保留了对应的特殊组，删掉了的话这些人实际读不到。
 - `authorizedView` / `authorizedDataset` / `authorizedRoutine` 行：表所在数据集授权了这些视图 / 数据集 / 例程，能查询它们的人可能间接读到数据，需人工判断。
 - 基本角色 Owner / Editor / Viewer 一律按「能读」列出；数据集手工删掉了 `projectReaders` 等特殊组时实际读不到（会多列）。
 - 退出码 1 = 有表不存在（`[SKIP]`）或读取失败（`[ERROR]`），其余结果已写入；修好后重跑。

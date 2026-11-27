@@ -7,6 +7,7 @@
 import csv
 import os
 import tempfile
+import time
 
 import pytest
 from google.cloud import bigquery
@@ -23,6 +24,21 @@ V_READERS = L.tbl("v_readers")                          # 授权视图（在 rls
 G_OUTER = L.grp("readers-outer")                        # 成员：Group rlsit-acl（嵌套组）+ SA cop-a
 ROLE_READ = f"projects/{L.PROJECT}/roles/rlsitTableReader"     # 自定义角色：含 getData
 ROLE_META = f"projects/{L.PROJECT}/roles/rlsitTableMeta"       # 自定义角色：不含 getData
+# 自定义角色：含 getData，绑定后软删除（绑定不生效）。每次运行用新的角色 ID：删除超过 7 天的角色既不能恢复，ID 也暂时不能复用
+ROLE_DELETED = f"projects/{L.PROJECT}/roles/rlsitDel{time.strftime('%Y%m%d%H%M%S')}"
+SA_COND_DV = f"{L.PREFIX}-cond-dv@{L.SA_POOL_PROJECT}.iam.gserviceaccount.com"      # 数据集 ACL：带条件的 Data Viewer（应列出并标注）
+SA_COND_META = f"{L.PREFIX}-cond-meta@{L.SA_POOL_PROJECT}.iam.gserviceaccount.com"  # 数据集 ACL：带条件的 Metadata Viewer（不应列出）
+SA_DELETED = f"{L.PREFIX}-deleted-probe@{L.SA_POOL_PROJECT}.iam.gserviceaccount.com"   # 只通过已删除角色被授权
+COND = {"title": "rlsit-cond", "expression": "request.time < timestamp('2099-01-01T00:00:00Z')"}
+
+
+def set_dataset_access_v3(ds_id, entries):
+    """用 REST datasets.patch?accessPolicyVersion=3 整体设置 ACL：保留项目特殊组 + entries（REST 形状，可带 condition）。"""
+    api = L.api("bigquery", "v2").datasets()
+    d = api.get(projectId=L.PROJECT, datasetId=ds_id, accessPolicyVersion=3).execute()
+    keep = [a for a in d.get("access", []) if "specialGroup" in a and not a.get("condition")]
+    api.patch(projectId=L.PROJECT, datasetId=ds_id, accessPolicyVersion=3,
+              body={"access": keep + entries, "etag": d["etag"]}).execute()
 
 
 def ensure_custom_role(role_name, permissions):
@@ -76,29 +92,30 @@ def tr(world):
     L.run_sql(f"CREATE OR REPLACE VIEW `{V_READERS}` AS SELECT region, amount FROM `{T_R1}`")
     ensure_custom_role(ROLE_READ, ["bigquery.tables.getData", "bigquery.tables.get"])
     ensure_custom_role(ROLE_META, ["bigquery.tables.get"])
+    ensure_custom_role(ROLE_DELETED, ["bigquery.tables.getData", "bigquery.tables.get"])
+    for e in (SA_COND_DV, SA_COND_META, SA_DELETED):
+        L.ensure_sa(e)
     L.ensure_group(G_OUTER, L.customer_id())
     for m in (L.G_ACL, L.SA_COP_A):
         L.eventually(lambda m=m: L.set_group_member(G_OUTER, m), timeout=300, interval=15, desc=f"outer ⊃ {m}")
 
-    # 数据集 ACL：只保留项目特殊组 + 本测试的条目（每次从干净状态开始）
-    def set_acl():
-        d = client.get_dataset(f"{L.PROJECT}.{R_DATASET}")
-        keep = [e for e in d.access_entries if e.entity_type == "specialGroup"]
-        d.access_entries = keep + [
-            bigquery.AccessEntry("WRITER", "userByEmail", L.SA_ETL),
-            bigquery.AccessEntry("READER", "groupByEmail", L.G_ACL),
-            bigquery.AccessEntry("READER", "domain", L.DOMAIN),
-            bigquery.AccessEntry("roles/bigquery.metadataViewer", "userByEmail", L.SA_COP_B),
-            bigquery.AccessEntry(None, "view", {"projectId": L.PROJECT, "datasetId": L.DATASET, "tableId": "v_readers"}),
-        ]
-        client.update_dataset(d, ["access_entries"])
-    L.eventually(set_acl, timeout=300, interval=10, desc="readers dataset acl")
+    # 数据集 ACL：只保留项目特殊组 + 本测试的条目（每次从干净状态开始；含带 IAM 条件的条目，须用 accessPolicyVersion=3）
+    acl = [{"role": "WRITER", "userByEmail": L.SA_ETL},
+           {"role": "READER", "groupByEmail": L.G_ACL},
+           {"role": "READER", "domain": L.DOMAIN},
+           {"role": "roles/bigquery.metadataViewer", "userByEmail": L.SA_COP_B},
+           {"role": "roles/bigquery.dataViewer", "userByEmail": SA_COND_DV, "condition": COND},
+           {"role": "roles/bigquery.metadataViewer", "userByEmail": SA_COND_META, "condition": COND},
+           {"view": {"projectId": L.PROJECT, "datasetId": L.DATASET, "tableId": "v_readers"}}]
+    L.eventually(lambda: set_dataset_access_v3(R_DATASET, acl), timeout=300, interval=10, desc="readers dataset acl")
 
     # 表 IAM（v1）：dataViewer、含 getData 的自定义角色、不含 getData 的自定义角色、新建 Group（同步到 BigQuery 需几分钟）
     bindings = [{"role": "roles/bigquery.dataViewer", "members": [f"serviceAccount:{L.SA_READER}", f"group:{G_OUTER}"]},
                 {"role": ROLE_READ, "members": [f"serviceAccount:{L.SA_COP_N}"]},
-                {"role": ROLE_META, "members": [f"serviceAccount:{L.SA_COP_M}"]}]
+                {"role": ROLE_META, "members": [f"serviceAccount:{L.SA_COP_M}"]},
+                {"role": ROLE_DELETED, "members": [f"serviceAccount:{SA_DELETED}"]}]
     L.eventually(lambda: set_table_bindings(T_R1, bindings), timeout=900, interval=30, desc="r1 table iam")
+    L.api("iam", "v1").projects().roles().delete(name=ROLE_DELETED).execute()   # 软删除：绑定保留但不生效
     yield
 
 
@@ -154,3 +171,23 @@ def test_tr05_org_ancestors_read(tr):
         pytest.skip("未设置 RLS_IT_ORG")
     code, log, _ = run(T_R1)
     assert code == 0 and f"organizations/{L.ORG}" in log, log
+
+
+def test_tr06_conditional_dataset_acl(tr):
+    # R-02：带条件的 Data Viewer 读到原始角色并标「（带条件）」；带条件的 Metadata Viewer 不列；不出现 _withcond_ / 角色读不到
+    code, log, rows = run(T_R1)
+    assert code == 0, log
+    r = {x["email"]: x for x in rows}
+    # 实测：v3 响应里 BigQuery 把 roles/bigquery.dataViewer 规范成旧式名 READER，条件保留
+    assert r[SA_COND_DV]["source"] in (f"数据集 ACL {L.PROJECT}.{R_DATASET}: READER（带条件）",
+                                       f"数据集 ACL {L.PROJECT}.{R_DATASET}: roles/bigquery.dataViewer（带条件）")
+    assert SA_COND_META not in r
+    assert "_withcond_" not in log and "_withcond_" not in str(rows)
+
+
+def test_tr07_deleted_custom_role_not_listed(tr):
+    # R-05：表 IAM 上绑定到已软删除的自定义角色 → 成员不列，[NOTE] 说明
+    code, log, rows = run(T_R1)
+    assert code == 0, log
+    assert SA_DELETED not in {x["email"] for x in rows}
+    assert f"[NOTE] 角色 {ROLE_DELETED} 已删除" in log

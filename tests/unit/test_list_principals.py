@@ -619,3 +619,15 @@ class TestAncestorsAndGroups:
         err = capsys.readouterr().err
         assert code == 1
         assert "[GROUP] 授权记录中的 Group 3 个，展开一层：嵌套组 1 个（只列组名）、外部域 1 个（未展开）、本域未能展开 1 个" in err
+
+
+class TestConditionalDatasetAcl:
+    """2026-11-27（审查 R-02 顺带修复）：数据集 ACL 用 accessPolicyVersion=3 读取，带条件的条目写成「角色（带条件）」。"""
+
+    def test_lp_c_01_conditional_acl_source(self, world, tmp_path):
+        world.dataset_acl["prod.dw"] += [("roles/bigquery.dataViewer", "iamMember", "user:cond@partner.com", True),
+                                         ("roles/bigquery.dataViewer_withcond_9b1e0d91", "userByEmail", "res@partner.com")]
+        code, rows, _ = run(tmp_path, "--projects", P1)
+        assert code == 0
+        assert rows["cond@partner.com"]["source"] == "数据集 ACL prod.dw: roles/bigquery.dataViewer（带条件）"
+        assert rows["res@partner.com"]["source"] == "数据集 ACL prod.dw: roles/bigquery.dataViewer（带条件）"

@@ -41,9 +41,14 @@ def world(monkeypatch):
     w.crm_children[F1] = {"folders": [], "projects": [(P, "ACTIVE")]}
     w.roles["organizations/111/roles/customReader"] = {"bigquery.tables.getData"}
     w.roles["projects/prod/roles/customMeta"] = {"bigquery.tables.get"}
+    w.roles["projects/prod/roles/deletedRole"] = {"bigquery.tables.getData"}     # 软删除：仍可读到定义，deleted = True
+    w.deleted_roles.add("projects/prod/roles/deletedRole")
+    w.role_errors["organizations/111/roles/hiddenRole"] = http_error(403, "You don't have permission to get the role")
+    # projects/prod/roles/goneRole 没有登记：读定义返回 404（不存在）
     # 组织 / 文件夹 / 项目 IAM
     w.iam_policies[f"organizations/{ORG}"] = [b(DV, "user:orgreader@partner.com"),
-                                              b("roles/storage.admin", "user:gcs-only@partner.com")]
+                                              b("roles/storage.admin", "user:gcs-only@partner.com"),
+                                              b("organizations/111/roles/hiddenRole", "user:hidden@partner.com")]
     w.iam_policies[F1] = [b("roles/viewer", "serviceAccount:folder-sa@other.iam.gserviceaccount.com"),
                           b("organizations/111/roles/customReader", "user:custom-org@partner.com")]
     w.iam_policies[f"projects/{P}"] = [
@@ -54,6 +59,7 @@ def world(monkeypatch):
         b("roles/bigquery.jobUser", "user:jobonly@partner.com"),
         b("projects/prod/roles/customMeta", "user:custommeta@partner.com"),
         b("projects/prod/roles/deletedRole", "user:ghostrole@partner.com"),
+        b("projects/prod/roles/goneRole", "user:gonerole@partner.com"),
         b("roles/owner", "user:Owner@Vendor.com"),
     ]
     w.iam_policies[f"projects/{P2}"] = [b(DV, "user:dev-reader@trip.com")]
@@ -107,10 +113,11 @@ def by_email(rows, table):
 ORDERS_EXPECTED = {
     # 组织 / 文件夹 IAM（继承）
     "orgreader@partner.com": "user", "folder-sa@other.iam.gserviceaccount.com": "serviceAccount",
+    "hidden@partner.com": "user",                                   # 角色定义 403：按能读列出（标注）
     "custom-org@partner.com": "user",
     # 项目 IAM
     "bi-team@trip.com": "group", "etl@prod.iam.gserviceaccount.com": "serviceAccount",
-    "cond-sa@prod.iam.gserviceaccount.com": "serviceAccount", "ghostrole@partner.com": "user",
+    "cond-sa@prod.iam.gserviceaccount.com": "serviceAccount",       # 已删除 / 不存在的角色的成员不列
     "owner@vendor.com": "user", "deleted:user:gone@trip.com?uid=1": "deleted", "trip.com": "domain",
     "principalSet://iam.googleapis.com/locations/global/workforcePools/p/*": "federated",
     # 数据集 ACL
@@ -165,28 +172,48 @@ class TestNormal:
         assert r["cond-sa@prod.iam.gserviceaccount.com"]["source"] == "项目 IAM prod: roles/bigquery.dataViewer（带条件）"
         assert r["cond-user@trip.com"]["source"] == "数据集 ACL prod.ods: READER（带条件）"
 
-    def test_tr_n_06_unknown_custom_role_listed_with_warn_once(self, world, tmp_path, capsys):
+    def test_tr_n_06_deleted_and_missing_roles_not_listed(self, world, tmp_path, capsys):
+        # R-05：软删除（200 + deleted）与不存在（404）的自定义角色，绑定不生效 → 其成员不列、[NOTE] 每个角色一次
         code, rows, _ = run(tmp_path, "--tables", T_ORD, T_USR)
         err = capsys.readouterr().err
         assert code == 0
-        assert err.count("[WARN] 读不到角色 projects/prod/roles/deletedRole 的定义") == 1
-        assert "ghostrole@partner.com" in by_email(rows, T_ORD)
-        assert "ghostrole@partner.com" in by_email(rows, T_USR)
+        for t in (T_ORD, T_USR):
+            assert "ghostrole@partner.com" not in by_email(rows, t) and "gonerole@partner.com" not in by_email(rows, t)
+        assert err.count("[NOTE] 角色 projects/prod/roles/deletedRole 已删除（绑定到它的授权不生效；7 天内恢复会重新生效）") == 1
+        assert err.count("[NOTE] 角色 projects/prod/roles/goneRole 不存在（绑定到它的授权不生效）") == 1
+        assert ("[NOTE] 2 个角色已删除 / 不存在（其成员未列入）：projects/prod/roles/deletedRole（已删除）, "
+                "projects/prod/roles/goneRole（不存在）") in err
 
-    def test_tr_n_06b_denied_custom_roles_hint(self, world, tmp_path, capsys, monkeypatch):
-        # 实测（Argolis）：执行账号没有组织层 Security Reviewer 时，组织级自定义角色读定义返回 403
-        real = ops.role_permissions
+    def test_tr_n_06b_denied_role_listed_with_source_note(self, world, tmp_path, capsys):
+        # R-07：读定义 403 → 按能读列出，source 标注；[WARN] 每个角色一次；汇总单独一行并提示 Security Reviewer
+        code, rows, _ = run(tmp_path, "--tables", T_ORD, T_USR)
+        err = capsys.readouterr().err
+        assert code == 0
+        assert by_email(rows, T_ORD)["hidden@partner.com"]["source"] == \
+            "组织 IAM organizations/111: organizations/111/roles/hiddenRole（角色定义读不到，按能读列出）"
+        assert err.count("[WARN] 读不到角色 organizations/111/roles/hiddenRole 的定义") == 1
+        assert ("[WARN] 1 个角色无权读取（HTTP 403；已按能读列出，source 已标注；执行账号多半缺少组织层 Security Reviewer"
+                in err)
+        assert "因其它原因读不到定义" not in err
 
-        def denied(ctx, role):
-            if role == "organizations/111/roles/customReader":
-                raise http_error(403, "You don't have permission to get the role")
-            return real(ctx, role)
-        monkeypatch.setattr(ops, "role_permissions", denied)
+    def test_tr_n_06c_other_error_listed_with_note_and_own_summary(self, world, tmp_path, capsys):
+        world.role_errors["organizations/111/roles/customReader"] = http_error(503, "backend unavailable")
         code, rows, _ = run(tmp_path, "--tables", T_ORD)
         err = capsys.readouterr().err
-        assert code == 0 and "custom-org@partner.com" in by_email(rows, T_ORD)
-        assert "[WARN] 2 个角色读不到定义" in err           # customReader（403）+ deletedRole（404）
-        assert "其中 1 个是无权读取（HTTP 403），执行账号多半缺少组织层 Security Reviewer" in err
+        assert code == 0
+        assert by_email(rows, T_ORD)["custom-org@partner.com"]["source"].endswith("（角色定义读不到，按能读列出）")
+        assert "[WARN] 1 个角色因其它原因读不到定义（已按能读列出，source 已标注）：organizations/111/roles/customReader" in err
+
+    def test_tr_n_06d_normal_rows_have_no_note(self, world, tmp_path):
+        _, rows, _ = run(tmp_path, "--tables", T_ORD)
+        notes = [r["email"] for r in rows if "角色定义读不到" in r["source"]]
+        assert notes == ["hidden@partner.com"]
+
+    def test_tr_n_06e_restored_role_counts_again(self, world, tmp_path):
+        # 7 天内恢复（deleted 不再为真）→ 绑定重新生效 → 照常列出
+        world.deleted_roles.clear()
+        _, rows, _ = run(tmp_path, "--tables", T_ORD)
+        assert by_email(rows, T_ORD)["ghostrole@partner.com"]["source"] == "项目 IAM prod: projects/prod/roles/deletedRole"
 
     def test_tr_n_07_basic_roles_not_looked_up(self, world, tmp_path, capsys):
         world.roles.pop("roles/owner", None)
@@ -196,9 +223,9 @@ class TestNormal:
 
     def test_tr_n_08_each_role_looked_up_once(self, world, tmp_path):
         run(tmp_path, "--tables", T_ORD, T_USR, T_SALES, T_DEV)
-        # 不同角色：dataViewer、storage.admin、customReader、jobUser、customMeta、deletedRole、dataEditor、
-        # metadataViewer（READER / WRITER / OWNER 换成 dataViewer / dataEditor / dataOwner）
-        assert world.calls["role"] == 9
+        # 不同角色：dataViewer、storage.admin、hiddenRole、customReader、jobUser、customMeta、deletedRole、goneRole、
+        # dataEditor、metadataViewer、dataOwner（READER / WRITER / OWNER 换成 dataViewer / dataEditor / dataOwner）
+        assert world.calls["role"] == 11
 
     def test_tr_n_09_group_expanded_one_level_with_group_source(self, world, tmp_path):
         _, rows, _ = run(tmp_path, "--tables", T_ORD)
@@ -238,7 +265,7 @@ class TestNormal:
     def test_tr_n_14_other_project_inherits_org_not_folder(self, world, tmp_path):
         _, rows, _ = run(tmp_path, "--tables", T_DEV)
         got = set(by_email(rows, T_DEV))
-        assert got == {"orgreader@partner.com", "dev-reader@trip.com"}
+        assert got == {"orgreader@partner.com", "hidden@partner.com", "dev-reader@trip.com"}
 
     def test_tr_n_15_each_resource_read_once(self, world, tmp_path):
         run(tmp_path, "--tables", T_ORD, T_USR, T_SALES, T_DEV)
@@ -280,7 +307,7 @@ class TestNormal:
     def test_tr_n_19_per_table_summary_and_done(self, world, tmp_path, capsys):
         run(tmp_path, "--tables", T_ORD, T_DEV)
         err = capsys.readouterr().err
-        assert f"[TABLE] {T_DEV}: 2 个主体（user 2）" in err
+        assert f"[TABLE] {T_DEV}: 3 个主体（user 3）" in err
         assert f"[TABLE] {T_ORD}: {len(ORDERS_EXPECTED)} 个主体" in err
         assert "===== 完成：2 张表" in err and "退出码 0" in err
 
@@ -496,3 +523,154 @@ class TestCore:
     ])
     def test_tr_c_07_describe_group_error(self, exc, cat):
         assert ops.describe_group_error(exc)[0] == cat
+
+
+# =========================================================================== #
+# R-02：数据集 ACL 的条件授权（REST accessPolicyVersion=3）与 _withcond_ 残留
+# =========================================================================== #
+class TestConditionalDatasetAcl:
+    def test_tr_c2_01_conditional_dataviewer_listed_marked_no_warn(self, world, tmp_path, capsys):
+        # R-02 + R-05 同时覆盖：带条件的 Data Viewer（v3 读到原始角色）列出并标注，且没有任何「读不到角色」的提示
+        world.dataset_acl["prod.ods"] += [(DV, "userByEmail", "cond-dv@trip.com", True),
+                                          ("roles/bigquery.metadataViewer", "userByEmail", "cond-meta@trip.com", True)]
+        code, rows, _ = run(tmp_path, "--tables", T_ORD)
+        err = capsys.readouterr().err
+        r = by_email(rows, T_ORD)
+        assert code == 0
+        assert r["cond-dv@trip.com"]["source"] == "数据集 ACL prod.ods: roles/bigquery.dataViewer（带条件）"
+        assert "cond-meta@trip.com" not in r
+        assert "roles/bigquery.dataViewer" not in "".join(l for l in err.splitlines() if "[WARN]" in l or "角色 " in l)
+
+    def test_tr_c2_02_strict_withcond_residue_restored(self, world, tmp_path, capsys):
+        # 保险：万一仍读到 <角色>_withcond_<hex>（未带 v3 时的形状），还原成原始角色判断并标「（带条件）」
+        world.dataset_acl["prod.ods"] += [(DV + "_withcond_9b1e0d91d484ce6af1f9", "userByEmail", "res-dv@trip.com"),
+                                          ("roles/bigquery.metadataViewer_withcond_0a1b2c", "userByEmail", "res-meta@trip.com")]
+        code, rows, _ = run(tmp_path, "--tables", T_ORD)
+        err = capsys.readouterr().err
+        r = by_email(rows, T_ORD)
+        assert code == 0
+        assert r["res-dv@trip.com"]["source"] == "数据集 ACL prod.ods: roles/bigquery.dataViewer（带条件）"
+        assert "res-meta@trip.com" not in r
+        assert "_withcond_" not in err.replace(str(tmp_path), "")                 # 无提示、无误报（去掉含用例名的临时路径）
+
+    @pytest.mark.parametrize("odd", [DV + "_withcond_XYZ", DV + "_withcond_", "projects/prod/roles/foo_withcond_9b1e-x"])
+    def test_tr_c2_03_unrecognized_withcond_listed_never_gone(self, world, tmp_path, capsys, odd):
+        # 不符合严格格式的 _withcond_ 名字：按「无法判断」处理——列出 + [WARN] + 标注，不调 API，绝不当作「不存在」
+        world.dataset_acl["prod.ods"].append((odd, "userByEmail", "odd@trip.com"))
+        code, rows, _ = run(tmp_path, "--tables", T_ORD)
+        err = capsys.readouterr().err
+        assert code == 0
+        assert by_email(rows, T_ORD)["odd@trip.com"]["source"] == \
+            f"数据集 ACL prod.ods: {odd}（角色定义读不到，按能读列出）"
+        assert f"[WARN] 读不到角色 {odd} 的定义（无法识别的带条件角色名）" in err
+        assert f"{odd}（不存在）" not in err
+
+    def test_tr_c2_04_split_withcond(self):
+        assert core.split_withcond(DV + "_withcond_9b1e0d91d484ce6af1f9") == (DV, True)
+        assert core.split_withcond(DV + "_withcond_ABC") == (DV + "_withcond_ABC", False)   # 只认小写十六进制
+        assert core.split_withcond(DV) == (DV, False)
+        assert core.split_withcond(None) == (None, False)
+        assert core.split_withcond("_withcond_abc") == ("_withcond_abc", False)          # 前面必须有角色名
+
+    def test_tr_c2_05_acl_members_marks_conditional(self):
+        entries = [(DV, "userByEmail", "a@x.com", True), (DV + "_withcond_abc123", "userByEmail", "b@x.com"),
+                   ("READER", "userByEmail", "c@x.com", False), ("READER", "userByEmail", "d@x.com")]
+        assert core.acl_members(entries, "数据集 ACL p.d") == [
+            ("a@x.com", "user", "数据集 ACL p.d: roles/bigquery.dataViewer（带条件）"),
+            ("b@x.com", "user", "数据集 ACL p.d: roles/bigquery.dataViewer（带条件）"),
+            ("c@x.com", "user", "数据集 ACL p.d: READER"), ("d@x.com", "user", "数据集 ACL p.d: READER")]
+
+
+class _Req:
+    def __init__(self, resp):
+        self.resp = resp
+
+    def execute(self):
+        return self.resp
+
+
+class _FakeBqApi:
+    """只实现 datasets().get(...)：记录参数，返回给定的 REST 响应。"""
+
+    def __init__(self, resp):
+        self.resp, self.kwargs = resp, None
+
+    def datasets(self):
+        return self
+
+    def get(self, **kwargs):
+        self.kwargs = kwargs
+        return _Req(self.resp)
+
+
+class TestDatasetAccessRest:
+    def test_tr_r_01_rest_v3_parsed_with_all_entity_types(self):
+        real_ops = ops                                           # 本用例不用 world fixture：gcp_ops 是真实实现
+        resp = {"access": [
+            {"role": "READER", "specialGroup": "projectReaders"},
+            {"role": "WRITER", "userByEmail": "etl@p.iam.gserviceaccount.com"},
+            {"role": "roles/bigquery.dataViewer", "iamMember": "user:a@x.com",
+             "condition": {"title": "t", "expression": "request.time < timestamp('2027-01-01T00:00:00Z')"}},
+            {"role": "READER", "groupByEmail": "g@x.com"},
+            {"role": "READER", "domain": "x.com"},
+            {"view": {"projectId": "p", "datasetId": "d", "tableId": "v"}},
+            {"routine": {"projectId": "p", "datasetId": "d", "routineId": "r"}},
+            {"dataset": {"dataset": {"projectId": "p", "datasetId": "e"}, "targetTypes": ["VIEWS"]}},
+            {"role": "READER", "someFutureKey": "zzz"},             # 不认识的类型：跳过
+        ]}
+        api = _FakeBqApi(resp)
+
+        class C:
+            bqapi = api
+        out = real_ops.dataset_access_entries(C(), "p.d")
+        assert api.kwargs == {"projectId": "p", "datasetId": "d", "accessPolicyVersion": 3}
+        assert out == [
+            ("READER", "specialGroup", "projectReaders", False),
+            ("WRITER", "userByEmail", "etl@p.iam.gserviceaccount.com", False),
+            ("roles/bigquery.dataViewer", "iamMember", "user:a@x.com", True),
+            ("READER", "groupByEmail", "g@x.com", False),
+            ("READER", "domain", "x.com", False),
+            (None, "view", {"projectId": "p", "datasetId": "d", "tableId": "v"}, False),
+            (None, "routine", {"projectId": "p", "datasetId": "d", "routineId": "r"}, False),
+            (None, "dataset", {"dataset": {"projectId": "p", "datasetId": "e"}, "targetTypes": ["VIEWS"]}, False)]
+        # 授权视图 / 例程 / 数据集仍能从新格式拿到引用
+        assert core.authorized_refs(out) == [("授权视图", "p.d.v", "p"), ("授权例程", "p.d.r", "p"), ("授权数据集", "p.e", "p")]
+        assert real_ops.dataset_access(C(), "p.d") == out              # list_principals 共用
+
+
+class _FakeIam:
+    """只实现 roles / organizations().roles() / projects().roles() 的 get(name=...)。"""
+
+    def __init__(self, resp):
+        self.resp, self.calls = resp, []
+
+    def roles(self):
+        return self
+
+    def organizations(self):
+        return self
+
+    def projects(self):
+        return self
+
+    def get(self, name):
+        self.calls.append(name)
+        return _Req(self.resp)
+
+
+class TestRoleDefinition:
+    @pytest.mark.parametrize("resp, expected", [
+        ({"includedPermissions": ["bigquery.tables.getData"]}, ({"bigquery.tables.getData"}, False)),
+        ({"includedPermissions": ["bigquery.tables.getData"], "deleted": True}, ({"bigquery.tables.getData"}, True)),
+        ({}, (set(), False)),
+    ])
+    def test_tr_rd_01_parses_permissions_and_deleted(self, resp, expected):
+        iam = _FakeIam(resp)
+
+        class C:
+            def _build(self, name, version):
+                assert (name, version) == ("iam", "v1")
+                return iam
+        for role in ("roles/bigquery.dataViewer", "organizations/1/roles/x", "projects/p/roles/y"):
+            assert ops.role_definition(C(), role) == expected
+        assert iam.calls == ["roles/bigquery.dataViewer", "organizations/1/roles/x", "projects/p/roles/y"]

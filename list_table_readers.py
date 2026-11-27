@@ -8,7 +8,9 @@
 
 判定「能读表数据」（角色含 bigquery.tables.getData）:
   - 预定义角色（roles/bigquery.dataViewer / dataEditor / dataOwner / admin 等）与自定义角色：读取角色定义的权限列表判断
-    （每个角色只读一次）；读不到角色定义（如角色已删除、执行账号无 iam.roles.get）时按「能读」处理并 [WARN]（宁可多列）。
+    （每个角色只读一次）。自定义角色已删除（7 天内 deleted = true）或不存在（404）：绑定到它的授权不生效 → 不算，[NOTE]；
+    无权读取（403，多半缺 iam.roles.get）或其它原因读不到定义：按「能读」处理（宁可多列），[WARN]，
+    source 末尾标「（角色定义读不到，按能读列出）」。
   - 基本角色 Owner / Editor / Viewer：IAM 权限里没有 getData，但数据集 ACL 默认带特殊组 projectOwners / projectWriters /
     projectReaders，借此能读表 → 一律按「能读」处理（数据集手工删掉了这些特殊组时会多列）。
   - 数据集旧式 ACL 的 READER / WRITER / OWNER：等同 dataViewer / dataEditor / dataOwner。
@@ -16,7 +18,7 @@
 扫描的四层授权（授在上层的角色继承到表）:
   1. 组织 / 文件夹 IAM：用 getAncestry 找到表所在项目的全部上级
   2. 项目 IAM
-  3. 数据集 ACL（含带 IAM 条件的条目）
+  3. 数据集 ACL（REST datasets.get?accessPolicyVersion=3，带 IAM 条件的条目读到原始角色与条件）
   4. 表 IAM
   带条件的授权同样纳入，source 标「（带条件）」（不判断条件是否成立）。
   每个上级 / 项目 / 数据集 / 角色 / Group 只读取一次，多张表共用；每张表读一次表 IAM（与其它脚本共用 1200 次/分钟限速）。
@@ -32,7 +34,7 @@ Group 展开一层: 授权中出现的 Group 用 Cloud Identity 列出直接成�
   authorizedView / authorizedDataset / authorizedRoutine 单独成行；不展开它们的读者（能读到哪些行列取决于视图 SQL）。
 
 不评估（需要时人工核对）: IAM 条件是否成立；IAM 拒绝策略（deny policy）与主体访问边界；表上已有的行级规则
-  （能读不等于能看到全部行）；授权视图 / 数据集 / 例程的读者。
+  （能读不等于能看到全部行）；授权视图 / 数据集 / 例程的读者；Analytics Hub 链接数据集的订阅者。
 
 输出: CSV（UTF-8 BOM，默认 table_readers.csv），四列 table, email, principal_type, source，每行一个「表 × 主体」:
   principal_type ∈ serviceAccount / serviceAgent / user / group / domain / public / federated / deleted /
@@ -58,7 +60,7 @@ Group 展开一层: 授权中出现的 Group 用 Cloud Identity 列出直接成�
   - quota 项目：启用 cloudresourcemanager、iam、bigquery、cloudidentity API；执行账号在该项目上有
     roles/serviceusage.serviceUsageConsumer
 
-退出码: 0 成功（展不开的 Group、读不到的自定义角色都不算失败）；
+退出码: 0 成功（展不开的 Group、已删除 / 不存在 / 读不到定义的自定义角色都不算失败）；
         1 有表不存在 [SKIP] 或读取失败 [ERROR]（其余表照常扫描，结果仍写入 CSV）；2 参数错误
 """
 
@@ -98,15 +100,44 @@ def iam_where(resource):
     return f"项目 IAM {rid}"
 
 
+UNREADABLE_ROLE_NOTE = "角色定义读不到，按能读列出"
+
+
 class RoleChecker:
-    """角色是否含 bigquery.tables.getData；同一角色只查询一次（线程安全）。读不到角色定义时视为含有（宁可多列）。"""
+    """
+    角色是否含 bigquery.tables.getData；同一角色只查询一次（线程安全）。
+      - 正常读到：按权限判断
+      - 已删除（deleted = true）/ 不存在（404）：绑定到它的授权不生效 → 不算能读，[NOTE]（gone）
+      - 无权读取（403）/ 其它错误 / 无法识别的 _withcond_ 角色名：读不到定义 → 按能读处理（宁可多列），[WARN]，
+        source 末尾标「（角色定义读不到，按能读列出）」（denied / other）
+    """
 
     def __init__(self, ctx):
         self.ctx = ctx
         self._cache = {}
         self._lock = threading.Lock()
-        self.unknown = set()
-        self.denied = set()                   # 其中因无权限（403）读不到的
+        self.gone = {}                        # 角色 -> 「已删除」/「不存在」
+        self.denied = set()                   # 无权读取（403）
+        self.other = set()                    # 其它原因读不到
+
+    def note(self, role):
+        """source 末尾的标注：读不到定义、按能读列出的角色返回标注文字，其余返回 None。"""
+        return UNREADABLE_ROLE_NOTE if role in self.denied or role in self.other else None
+
+    def _classify(self, role):
+        """-> (是否算能读, 类别 None / gone / denied / other, 说明)。"""
+        if core.WITHCOND_MARK in role:        # 严格格式的 _withcond_<hex> 已在 rls_core 还原；到这里的是无法识别的写法
+            return True, "other", "无法识别的带条件角色名"
+        try:
+            perms, deleted = ops.role_definition(self.ctx, role)
+        except Exception as e:  # noqa: BLE001
+            status = getattr(getattr(e, "resp", None), "status", None)
+            if status == 404:
+                return False, "gone", "不存在"
+            return True, ("denied" if status == 403 else "other"), ops.brief_error(e, 150)
+        if deleted:
+            return False, "gone", "已删除"
+        return core.GET_DATA_PERMISSION in perms, None, ""
 
     def __call__(self, role):
         if not role:
@@ -116,19 +147,22 @@ class RoleChecker:
         with self._lock:
             if role in self._cache:
                 return self._cache[role]
-        try:
-            ok = core.GET_DATA_PERMISSION in ops.role_permissions(self.ctx, role)
-        except Exception as e:  # noqa: BLE001
-            ok = True
-            with self._lock:
-                first = role not in self.unknown
-                self.unknown.add(role)
-                if getattr(getattr(e, "resp", None), "status", None) == 403:
-                    self.denied.add(role)
-            if first:
-                ops.log(f"[WARN] 读不到角色 {role} 的定义（{ops.brief_error(e, 150)}），按「能读表数据」处理，其成员照常列出")
+        ok, kind, detail = self._classify(role)
         with self._lock:
+            first = role not in self._cache
             self._cache[role] = ok
+            if kind == "gone":
+                self.gone[role] = detail
+            elif kind == "denied":
+                self.denied.add(role)
+            elif kind == "other":
+                self.other.add(role)
+        if first and kind == "gone":
+            extra = "（绑定到它的授权不生效；7 天内恢复会重新生效）" if detail == "已删除" else "（绑定到它的授权不生效）"
+            ops.log(f"[NOTE] 角色 {role} {detail}{extra}，其成员未列入")
+        elif first and kind in ("denied", "other"):
+            ops.log(f"[WARN] 读不到角色 {role} 的定义（{detail}），按「能读表数据」处理，其成员照常列出，"
+                    f"source 标「{UNREADABLE_ROLE_NOTE}」")
         return ok
 
 
@@ -229,7 +263,7 @@ def _main(argv):
 
     # ---- 角色是否含 getData（每个角色只查一次，并行预取） ----
     roles = {bd.get("role") for bds in list(iam.values()) + list(table_iam.values()) for bd in bds}
-    roles |= {core.dataset_role_name(r) for entries in acl.values() for r, *_ in entries}
+    roles |= {core.dataset_role_name(core.split_withcond(r)[0]) for entries in acl.values() for r, *_ in entries}
     roles = sorted(r for r in roles if r and r not in core.BASIC_ROLES)
     checker = RoleChecker(ctx)
     ops.parallel_map(checker, roles, workers=workers, desc="role")
@@ -243,11 +277,11 @@ def _main(argv):
         book = core.PrincipalBook()
         for res_name in ancestors.get(prj, []) + [f"projects/{prj}"]:
             if res_name in iam:
-                for v, ptype, src in core.reader_binding_members(iam[res_name], iam_where(res_name), checker):
+                for v, ptype, src in core.reader_binding_members(iam[res_name], iam_where(res_name), checker, checker.note):
                     book.add(v, ptype, src)
         if ds in acl:
             where = f"数据集 ACL {ds}"
-            for v, ptype, src in core.reader_acl_members(acl[ds], where, checker):
+            for v, ptype, src in core.reader_acl_members(acl[ds], where, checker, checker.note):
                 book.add(v, ptype, src)
             authz = core.authorized_rows(acl[ds], where)
             for ref, ptype, src in authz:
@@ -257,7 +291,7 @@ def _main(argv):
                 ops.log(f"[NOTE] 数据集 {ds} 的 ACL 授权了 {len(authz)} 个视图 / 数据集 / 例程（能查询它们的人可能间接读到"
                         f"数据，需人工判断；已单独写入 CSV）：{', '.join(r for r, _, _ in authz)}")
         if t in table_iam:
-            for v, ptype, src in core.reader_binding_members(table_iam[t], "表 IAM", checker):
+            for v, ptype, src in core.reader_binding_members(table_iam[t], "表 IAM", checker, checker.note):
                 book.add(v, ptype, src)
         books[t] = book
 
@@ -317,10 +351,15 @@ def _main(argv):
             by_cat[cat] = by_cat.get(cat, 0) + 1
         ops.log(f"[NOTE] {len(unexpanded)} 个 Group 未展开（成员未列入 CSV）："
                 + "、".join(f"{c} {n}" for c, n in sorted(by_cat.items(), key=lambda x: -x[1])))
-    if checker.unknown:
-        hint = (f"；其中 {len(checker.denied)} 个是无权读取（HTTP 403），执行账号多半缺少组织层 Security Reviewer"
-                "（iam.roles.get）——这些角色的成员可能多列，补授权后重跑即可消除") if checker.denied else ""
-        ops.log(f"[WARN] {len(checker.unknown)} 个角色读不到定义，已按「能读表数据」处理{hint}：{', '.join(sorted(checker.unknown))}")
+    if checker.gone:
+        ops.log(f"[NOTE] {len(checker.gone)} 个角色已删除 / 不存在（其成员未列入）："
+                + ", ".join(f"{r}（{k}）" for r, k in sorted(checker.gone.items())))
+    if checker.denied:
+        ops.log(f"[WARN] {len(checker.denied)} 个角色无权读取（HTTP 403；已按能读列出，source 已标注；执行账号多半缺少组织层 "
+                f"Security Reviewer（iam.roles.get），补授权后重跑即可消除）：{', '.join(sorted(checker.denied))}")
+    if checker.other:
+        ops.log(f"[WARN] {len(checker.other)} 个角色因其它原因读不到定义（已按能读列出，source 已标注）："
+                f"{', '.join(sorted(checker.other))}")
     extra = []
     if skipped:
         extra.append(f"{len(skipped)} 张表不存在")
