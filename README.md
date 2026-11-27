@@ -503,7 +503,7 @@ python list_table_readers.py --tables tables.csv -o readers.csv
 |---|---|---|---|
 | 1 | quota 项目（APIs & Services） | 启用 API：`cloudresourcemanager`、`iam`、`bigquery`、`cloudidentity`、`admin`、`iamcredentials` | 全部脚本 |
 | 2 | admin.google.com（Workspace / Cloud Identity） | 自定义管理员角色，只勾 **Users → Read**、**Groups → Read** | 第 1 步：列出账号目录中的 user 和 Group、展开 Group 成员 |
-| 3 | 组织层级 IAM | **Browser**、**Security Reviewer**、**BigQuery Metadata Viewer** | 第 1 步：遍历项目、列出 SA、读取各层级 IAM 与 BigQuery 授权 |
+| 3 | 组织层级 IAM | **Browser**、**Security Reviewer**、**BigQuery Metadata Viewer** | 第 1 步：遍历项目、列出 SA、读取各层级 IAM 与 BigQuery 授权；读取自定义角色的定义（list_table_readers 判断能否读表） |
 | 4 | quota 项目 IAM | **Service Usage Consumer** | 全部脚本：以 quota 项目的名义调用 API（缺少时所有调用报 403 `USER_PROJECT_DENIED`） |
 | 5 | quota 项目 IAM | **BigQuery Job User** | 第 4、8、9 步：运行查询与 DDL |
 | 5 | 业务表所在项目（或数据集） | **BigQuery Data Owner** | 第 3 步：读写表级 IAM（`bigquery.tables.getIamPolicy` / `setIamPolicy`）；第 4、8、9 步：创建、修改、删除行级规则 |

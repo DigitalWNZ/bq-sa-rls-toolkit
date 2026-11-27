@@ -46,7 +46,7 @@
        cloudidentity.googleapis.com admin.googleapis.com iamcredentials.googleapis.com --project <quota项目>
    ```
 2. 在 admin.google.com 新建一个管理员角色，只勾选 **Users → Read** 和 **Groups → Read**，然后将这个角色分配给跑脚本的 user / SA。（目的：列出组织下所有的 user 和 Group，并展开 Group 成员）
-3. 在 Google Cloud Console / IAM，组织层级，给跑脚本的 user / SA 授权：**Browser**、**Security Reviewer**、**BigQuery Metadata Viewer**。（目的：列出组织下所有项目和 SA，并读取各层级、数据集、表的 IAM 授权）
+3. 在 Google Cloud Console / IAM，组织层级，给跑脚本的 user / SA 授权：**Browser**、**Security Reviewer**、**BigQuery Metadata Viewer**。（目的：列出组织下所有项目和 SA，并读取各层级、数据集、表的 IAM 授权；读取自定义角色的定义（list_table_readers 判断能否读表））
 4. 在 Google Cloud Console / IAM，quota 项目上，给跑脚本的 user / SA 授权：**Service Usage Consumer**。（目的：允许以 quota 项目的名义调用 API）
 5. 在 Google Cloud Console / IAM：
    - quota 项目上，授权 **BigQuery Job User**；（目的：运行 BigQuery 查询和 DDL）
