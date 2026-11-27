@@ -32,6 +32,19 @@ REG_FIELDS = [("id", "STRING", "REQUIRED"), ("table_name", "STRING", "REQUIRED")
               ("status", "INTEGER", "REQUIRED"), ("create_time", "TIMESTAMP", "REQUIRED"),
               ("update_time", "TIMESTAMP", "REQUIRED")]
 
+# list_table_readers：常用预定义角色的权限（只列判断需要的几项；与真实角色一致：前四个含 getData，后三个不含）
+_GD = "bigquery.tables.getData"
+DEFAULT_ROLES = {
+    "roles/bigquery.dataViewer": {_GD, "bigquery.tables.get", "bigquery.tables.list"},
+    "roles/bigquery.dataEditor": {_GD, "bigquery.tables.updateData", "bigquery.tables.create"},
+    "roles/bigquery.dataOwner": {_GD, "bigquery.tables.setIamPolicy"},
+    "roles/bigquery.admin": {_GD, "bigquery.jobs.create", "bigquery.datasets.update"},
+    "roles/bigquery.metadataViewer": {"bigquery.tables.get", "bigquery.tables.list"},
+    "roles/bigquery.jobUser": {"bigquery.jobs.create"},
+    "roles/bigquery.user": {"bigquery.jobs.create", "bigquery.datasets.create", "bigquery.tables.list"},
+    "roles/storage.admin": {"storage.objects.get"},
+}
+
 
 class FakeWorld:
     def __init__(self):
@@ -59,6 +72,9 @@ class FakeWorld:
         self.dataset_acl = {}     # "p.d" -> [(role, entity_type, entity_id)]
         self.table_iam = {}       # "p.d.t" -> [binding]
         self.groups = {}          # group email -> [(member, type)] 或 None（读不到）
+        self.group_errors = {}    # group email -> 展开时抛出的异常（模拟 API 未启用、限流重试用尽等）
+        # list_table_readers：角色定义（角色 -> 权限集合；没有登记的角色读取时报 404）
+        self.roles = {k: set(v) for k, v in DEFAULT_ROLES.items()}
         self.fail_resources = set()   # "sa:p" / "iam:projects/p" / "datasets:p" / "acl:p.d" / "tables:p.d" / "table_iam:p.d.t" / "crm:folders/1" / "customer:1"
         self.not_found_resources = set()   # 同上的键：抛真实的 HttpError 404（如表在列出之后被删除）
         # copilot
@@ -397,12 +413,27 @@ def install(monkeypatch, world, script_module=None):
         """直接成员 [(email, type)]；world.groups 中没有或为 None = 读不到（返回 None 并写原因）。"""
         world.hit("group")
         guard(f"group:{g}")
+        if g in world.group_errors:
+            raise world.group_errors[g]
         items = world.groups.get(g)
         if items is None:
             if reasons is not None:
                 reasons[g] = f"{ops.GROUP_UNREADABLE_REASON}: HTTP 403"
             return None
         return [(e.lower(), t) for e, t in items]
+
+    def dataset_access_entries(ctx, d):
+        """[(role, entity_type, entity_id, 是否带条件)]；world.dataset_acl 中的 3 元组视为不带条件。"""
+        guard(f"acl:{d}")
+        world.hit("dataset_acl")
+        return [tuple(e) if len(e) == 4 else (*e, False) for e in world.dataset_acl.get(d, [])]
+
+    def role_permissions(ctx, role):
+        guard(f"role:{role}")
+        world.hit("role")
+        if role not in world.roles:
+            raise http_error(404, f"Role {role} not found")
+        return set(world.roles[role])
 
     def directory_groups(ctx, customer):
         guard(f"dir_groups:{customer}")
@@ -416,5 +447,6 @@ def install(monkeypatch, world, script_module=None):
                      ("dataset_access", dataset_access), ("dataset_tables", dataset_tables),
                      ("table_iam_bindings", table_iam_bindings), ("group_members_typed", group_members_typed),
                      ("directory_groups", directory_groups), ("table_iam_policy", table_iam_policy),
-                     ("set_table_iam_policy", set_table_iam_policy)):
+                     ("set_table_iam_policy", set_table_iam_policy),
+                     ("dataset_access_entries", dataset_access_entries), ("role_permissions", role_permissions)):
         monkeypatch.setattr(ops, name, fn)

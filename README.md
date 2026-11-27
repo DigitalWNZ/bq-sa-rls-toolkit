@@ -2,6 +2,7 @@
 
 为 BigQuery 表批量设置 / 回退行级权限（Row-Level Security）的 5 个 Python 脚本，对应方案文档
 「[BigQuery 行级权限 (RLS) 方案](https://docs.google.com/document/d/1SYnwBy28UIU6abcUZskOT_Quccqx5oxYlAkIIIzJ53c/edit)」中由 GCP 提供的 5 个步骤（第 1、3、4、8、9 步）。
+另有一个**上线前评估工具** `list_table_readers.py`（不占步骤编号）：列出指定表现在有哪些人能读数据。
 
 | 文档 | 内容 |
 |---|---|
@@ -22,6 +23,7 @@
   - [3. apply_copilot_rls.py](#3-apply_copilot_rlspycopilot-group-按条件表过滤第-8-步)
   - [4. rollback_rls.py](#4-rollback_rlspy回退第-9-步)
   - [5. grant_table_viewer.py](#5-grant_table_viewerpy给-group-统一授予表级读权限第-3-步)
+  - [6. list_table_readers.py](#6-list_table_readerspy查看指定表的读者上线前评估)
 - [权限要求汇总](#权限要求汇总)
 - [安全须知（信任边界）](#安全须知信任边界)
 - [限制与注意事项](#限制与注意事项)
@@ -68,6 +70,7 @@ flowchart TD
 | `apply_copilot_rls.py` | 第 8 步：为 Copilot Group 在每张表上设置一条按条件表过滤的规则 |
 | `rollback_rls.py` | 第 9 步：删除目标表上的 RLS 规则（按主体 / 规则名 / 全部） |
 | `grant_table_viewer.py` | 第 3 步：给多个 Group 统一授予多张表的表级 BigQuery Data Viewer（读权限） |
+| `list_table_readers.py` | 上线前评估（不占步骤编号）：列出指定表的读者（四层授权中角色含 `bigquery.tables.getData` 的主体，Group 展开一层），输出 CSV |
 | `rls_core.py` | 纯逻辑：参数解析、规则命名、DDL 生成、计划（CREATE / NOOP / REPLACE）、CSV |
 | `gcp_ops.py` | GCP 调用：BigQuery / IAM / Resource Manager / Cloud Identity / Admin SDK，含重试、限速、并行 |
 | `gcp_auth.py` | 凭证：自动确定执行账号与 quota 项目，token 自动刷新 |
@@ -91,7 +94,7 @@ python apply_bypass_rls.py --group group_existingsa_read@trip.com \
     --registry-table trip-bq-admin.bq_auth.adm_user_mem_copilot_tb --apply
 ```
 
-### 执行账号与 quota 项目（五个脚本相同，均可不写）
+### 执行账号与 quota 项目（全部脚本相同，均可不写）
 
 | 项 | 确定顺序 | 都取不到时 |
 |---|---|---|
@@ -104,7 +107,7 @@ python apply_bypass_rls.py --group group_existingsa_read@trip.com \
 
 | 项 | 约定 |
 |---|---|
-| 默认演练 | 四个会做变更的脚本（grant_table_viewer、apply_bypass、apply_copilot、rollback）默认**只演练**（打印将执行的变更，不做变更）；加 `--apply` 才执行。list_principals 只读 |
+| 默认演练 | 四个会做变更的脚本（grant_table_viewer、apply_bypass、apply_copilot、rollback）默认**只演练**（打印将执行的变更，不做变更）；加 `--apply` 才执行。list_principals、list_table_readers 只读 |
 | 列表参数 | `--tables` / `--datasets` / `--projects` / `--principals` / `--policy-names` / `--organizations`：值可直接写（逗号或空格分隔），也可写 **`.csv` 文件**（单列、无表头、每行一个值；空行忽略；不支持注释），可混用；**同一参数写多次会累加** |
 | `.csv` 判定 | 以 `.csv` 结尾（不区分大小写）且没有被反引号包住即当作文件；文件不存在 → 退出码 2 |
 | 表名写法 | 参数和参数文件中一律 `project.dataset.table`（必须三段），**反引号可选**（可直接从 SQL / 控制台复制，如 `` `trip-prod.dw.orders` ``）；**不接受** `project:dataset.table`。数据集 `project.dataset`，同样反引号可选。（在 shell 里写反引号要加引号：`--tables '`p.d.t`'`） |
@@ -116,9 +119,9 @@ python apply_bypass_rls.py --group group_existingsa_read@trip.com \
 | 错误输出 | 不输出 Python 堆栈，打印 `[ERROR] <类型>: <信息>`（设 `RLS_DEBUG=1` 可看完整堆栈） |
 | 暂时性错误 | 速率限制 / 后端错误 / 网络超时自动指数退避重试（总计 300 秒内） |
 | 输出 CSV | UTF-8 BOM（Excel 可直接打开）；单元格做公式注入防护 |
-| 运行日志 | 五个脚本每次运行都把屏幕输出**原样**另存到 **当前目录下的 `logs/<脚本名>_<YYYYMMDD_HHMMSS>.log`**（目录不存在自动创建；同一秒重名加 `_2`；永不覆盖、不自动清理）。`--log-dir <目录>` 可改保存位置。第一行 `[LOG] 日志文件: …` 提示文件位置；日志文件建不了时只打印 `[WARN]`，脚本照常运行。参数写错导致 argparse 报错、或 `--help` 时不生成。日志含账号邮箱 / 表名，`.gitignore` 已忽略 |
+| 运行日志 | 全部脚本每次运行都把屏幕输出**原样**另存到 **当前目录下的 `logs/<脚本名>_<YYYYMMDD_HHMMSS>.log`**（目录不存在自动创建；同一秒重名加 `_2`；永不覆盖、不自动清理）。`--log-dir <目录>` 可改保存位置。第一行 `[LOG] 日志文件: …` 提示文件位置；日志文件建不了时只打印 `[WARN]`，脚本照常运行。参数写错导致 argparse 报错、或 `--help` 时不生成。日志含账号邮箱 / 表名，`.gitignore` 已忽略 |
 
-**退出码**（五个脚本相同）：
+**退出码**（全部脚本相同）：
 
 | 码 | 含义 |
 |---|---|
@@ -191,7 +194,7 @@ apply_bypass **只处理**登记表中 `rls_enabled = 1` 的表（不扫描项�
 | `--exclude-patterns` | 从输出中去掉匹配通配符的邮箱，如 `'copilot-*@*'` |
 | `-o` | 输出 CSV，默认 `principals.csv` |
 | `--parallel` | 并发数，默认 16 |
-| `--gcloud-account` / `--quota-project` | 可选，见[快速开始](#执行账号与-quota-项目五个脚本相同均可不写) |
+| `--gcloud-account` / `--quota-project` | 可选，见[快速开始](#执行账号与-quota-项目全部脚本相同均可不写) |
 
 **从哪里列出谁**
 
@@ -422,11 +425,79 @@ python grant_table_viewer.py --groups group_high@trip.com,group_low@trip.com --t
 python grant_table_viewer.py --groups groups.csv --datasets trip-prod.dw --apply                            # 执行
 ```
 
+### 6. list_table_readers.py：查看指定表的读者（上线前评估）
+
+大规模推广 RLS 之前，先弄清楚**指定的表现在有哪些人能读数据**。从表出发扫描四层授权，列出角色含 `bigquery.tables.getData` 的全部主体；Group 展开一层，定位到具体的 SA / user。只读，不做任何变更；不属于 9 个步骤，随时可以运行。
+
+| 参数 | 说明 |
+|---|---|
+| `--tables`（必填） | `project.dataset.table`（值或 `.csv`，可混用、自动去重） |
+| `-o` | 输出 CSV，默认 `table_readers.csv` |
+| `--parallel` / `--gcloud-account` / `--quota-project` / `--log-dir` | 同上 |
+
+**扫描哪里**（授在上层的角色继承到表；每个上级 / 项目 / 数据集 / 角色 / Group 只读一次，多张表共用）：
+
+| 层 | 怎么读 |
+|---|---|
+| 组织 / 文件夹 IAM | `getAncestry` 找到表所在项目的全部上级，逐个 `getIamPolicy` |
+| 项目 IAM | `getIamPolicy` |
+| 数据集 ACL | `datasets.get`（含带 IAM 条件的条目） |
+| 表 IAM | `tables.getIamPolicy`（每张表一次，与其它脚本共用 1200 次/分钟限速：1000 张表约 1 分钟） |
+
+**怎样算「能读」**：角色含 `bigquery.tables.getData`。
+
+| 角色 | 判断 |
+|---|---|
+| 预定义角色（Data Viewer / Data Editor / Data Owner / BigQuery Admin 等）、自定义角色 | 读取角色定义的权限列表（每个角色只读一次）。Job User、Metadata Viewer、BigQuery User 等**不列** |
+| 读不到定义的自定义角色（如已删除、执行账号无 `iam.roles.get`） | 按「能读」处理（宁可多列），`[WARN]` 提示，不影响退出码。结尾汇总会指出其中几个是 403（多半缺组织层 Security Reviewer；测试环境实测缺它时同一张表多列了 9 个主体） |
+| 基本角色 Owner / Editor / Viewer | 按「能读」处理：IAM 权限里没有 getData，但数据集 ACL 默认带特殊组 `projectOwners` / `projectWriters` / `projectReaders`，借此能读表。**数据集手工删掉了这些特殊组时会多列** |
+| 数据集旧式 ACL 的 READER / WRITER / OWNER | 等同 Data Viewer / Data Editor / Data Owner |
+
+带条件的授权同样列出，`source` 标「（带条件）」（**不判断条件是否成立**）。非具体账号照样写入：`domain` / `public` / `federated` / `deleted`（同 list_principals）。
+
+**Group**：授权中出现的 Group 展开一层——直接成员中的 user / SA 列出，`source` 注明经由哪个 Group 以及**该 Group 在这张表上的权限来源**；成员中的 Group 只列组名（嵌套组，不再展开）；Group 本身也单独成行。
+**展不开的 Group 一律只提示、不影响退出码**（不论原因：外部域、已删除、执行账号没有「群组 → 读取」权限、Cloud Identity API 未启用、限流重试用尽等）：照样写入 CSV，`source` 末尾注明「未展开：原因」，结尾按原因分类汇总。
+
+> [!WARNING]
+> 如果 quota 项目没启用 Cloud Identity API、或执行账号没有「群组 → 读取」权限，**所有 Group 都展不开、但退出码仍是 0**。请看结尾的 `[NOTE] N 个 Group 未展开：…` 汇总行，原因是「Cloud Identity API 未在 quota 项目启用…」或「无权读取…」时，修正配置后重跑。
+
+**授权视图 / 数据集 / 例程**（只提示）：表所在数据集的 ACL 授权了视图 / 数据集 / 例程时打 `[NOTE]`，并以 `authorizedView` / `authorizedDataset` / `authorizedRoutine` 单独成行；**不展开它们的读者**（能读到哪些行列取决于视图 SQL，需人工判断）。
+
+**输出**：CSV 四列 `table, email, principal_type, source`，每行一个「表 × 主体」，按表、再按类型（SA → 服务代理 → user → group → 其它 → 授权对象）和 email 排序；`source` **全部列出、不截断**。结束时屏幕打印每张表的主体数。
+
+```
+table,email,principal_type,source
+trip-prod.ods.orders,etl@trip-prod.iam.gserviceaccount.com,serviceAccount,项目 IAM trip-prod: roles/bigquery.dataViewer；表 IAM: roles/bigquery.dataEditor
+trip-prod.ods.orders,alice@trip.com,user,Group 成员: bi-team@trip.com（该组：项目 IAM trip-prod: roles/viewer）
+trip-prod.ods.orders,bob@trip.com,user,组织 IAM organizations/123456789012: roles/bigquery.admin
+trip-prod.ods.orders,bi-team@trip.com,group,项目 IAM trip-prod: roles/viewer
+trip-prod.ods.orders,sub-team@trip.com,group,Group 成员: bi-team@trip.com（该组：项目 IAM trip-prod: roles/viewer）（嵌套组，未展开）
+trip-prod.ods.orders,partner@partner.com,group,数据集 ACL trip-prod.ods: READER（未展开：无权读取或不存在（含外部域的 Group））
+trip-prod.ods.orders,trip-prod.mart.v_orders,authorizedView,数据集 ACL trip-prod.ods: 授权视图
+```
+
+`source` 的位置写法：`组织 IAM organizations/<id>`、`文件夹 IAM folders/<id>`、`项目 IAM <项目>`、`数据集 ACL <项目.数据集>`、`表 IAM`、`Group 成员: <组>（该组：…）`；只列含 getData 的角色（同一主体在别处的 Job User 等不写）。
+
+| 情况 | 结果 |
+|---|---|
+| 表不存在 / 表所在数据集不存在 | `[SKIP]`，其余表照常，退出码 1 |
+| 读取表 IAM / 数据集 ACL / 项目或上级 IAM / getAncestry 失败 | `[ERROR]`，其余层与其余表照常写入，退出码 1 |
+| Group 展不开、自定义角色读不到定义 | `[NOTE]` / `[WARN]`，退出码 0 |
+
+**不评估**：IAM 条件是否成立；IAM 拒绝策略（deny policy）与主体访问边界；表上已有的行级规则（能读 ≠ 能看到全部行）；授权视图 / 数据集 / 例程的读者。
+
+**运行者权限**（只读）：组织层 **Browser**、**Security Reviewer**、**BigQuery Metadata Viewer**；quota 项目启用 `cloudresourcemanager`、`iam`、`bigquery`、`cloudidentity` 并有 **Service Usage Consumer**；可选 Workspace「群组 → 读取」（展开 Group）。
+
+```bash
+python list_table_readers.py --tables trip-prod.ods.orders,trip-prod.ods.users
+python list_table_readers.py --tables tables.csv -o readers.csv
+```
+
 ---
 
 ## 权限要求汇总
 
-与 [RUNBOOK 0.2](RUNBOOK.md#02-授予跑脚本的-user--sa-权限一次) 一致：跑脚本的 user / SA 被授予下面这些权限后，便可运行五个脚本（已在测试环境用新建、无任何权限的 user 和 SA 各实测一遍）。
+与 [RUNBOOK 0.2](RUNBOOK.md#02-授予跑脚本的-user--sa-权限一次) 一致：跑脚本的 user / SA 被授予下面这些权限后，便可运行全部脚本（第 1、3、4、8、9 步的五个脚本已在测试环境用新建、无任何权限的 user 和 SA 各实测一遍；list_table_readers 只需其中第 1、3、4 行，Groups → Read 可选）。
 
 | # | 在哪里 | 授予跑脚本的 user / SA | 用于 |
 |---|---|---|---|

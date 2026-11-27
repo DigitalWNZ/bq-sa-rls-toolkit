@@ -234,7 +234,7 @@ class TestNormal:
         code, rows, _ = run(tmp_path, "--projects", P1)
         err = capsys.readouterr().err
         assert code == 0 and "maybe@vendor.com" in rows
-        assert "[WARN]" not in err and not hasattr(ops, "role_permissions")
+        assert "[WARN]" not in err and world.calls.get("role", 0) == 0   # 不看角色：从不读取角色定义
 
     def test_lp_n_16_every_table_iam_read_including_views(self, world, tmp_path):
         run(tmp_path, "--projects", P1)

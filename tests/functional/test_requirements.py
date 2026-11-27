@@ -1,5 +1,5 @@
 """
-功能测试：逐条验证客户需求（F01–F20）是否 100% 满足。每个测试对应一条需求，在内存模拟的 GCP 上按客户的真实操作流程运行脚本。
+功能测试：逐条验证客户需求（F01–F34）是否 100% 满足。每个测试对应一条需求，在内存模拟的 GCP 上按客户的真实操作流程运行脚本。
 真实环境中对应的系统测试见 tests/integration（映射见 REQUIREMENTS 的第三列）。
 
 运行：.venv/bin/python -m pytest tests/functional -v
@@ -13,6 +13,7 @@ import apply_bypass_rls
 import apply_copilot_rls
 import grant_table_viewer
 import list_principals
+import list_table_readers
 import rls_core as core
 import rollback_rls
 from tests.unit.fakes import REG, FakeWorld, fake_auth, install
@@ -61,6 +62,13 @@ REQUIREMENTS = {
     "F30": ("grant_table_viewer：给多个 Group（--groups，值或 .csv）统一授予多张表（--tables / --datasets / --projects）"
             "的表级 BigQuery Data Viewer；已授权 NOOP；只加缺少的；其它授权保留；Group 不存在第一张表即停止",
             "test_z_grant_viewer::g01–g05"),
+    "F31": ("list_table_readers：对指定表（--tables，值或 .csv）列出有取数能力（角色含 bigquery.tables.getData：预定义 / 自定义 / "
+            "基本角色、旧式 ACL）的主体；扫描组织 / 文件夹 / 项目 IAM、数据集 ACL、表 IAM 四层", "test_z_table_readers::tr01 / tr05"),
+    "F32": ("list_table_readers：Group 展开一层定位到 SA / user（嵌套组只列组名）；展不开的 Group 不论原因只 [NOTE]、"
+            "写入组名、不影响退出码", "test_z_table_readers::tr02"),
+    "F33": ("list_table_readers：输出 CSV table, email, principal_type, source（每行一个表 × 主体；source 不截断，"
+            "Group 成员带上该组的权限来源；授权视图 / 数据集 / 例程单独成行）", "test_z_table_readers::tr01 / tr02"),
+    "F34": ("list_table_readers：只读；表 / 数据集不存在 [SKIP]、读取失败 [ERROR]，其余照常，退出码 1", "test_z_table_readers::tr03 / tr04"),
 }
 
 P = "trip-prod"
@@ -146,7 +154,7 @@ def copilot(tmp_path, *args):
 
 
 def test_requirement_table_complete():
-    assert sorted(REQUIREMENTS) == [f"F{i:02d}" for i in range(1, 31)]
+    assert sorted(REQUIREMENTS) == [f"F{i:02d}" for i in range(1, 35)]
 
 
 # --------------------------------------------------------------------------- #
@@ -445,3 +453,52 @@ def test_F30_grant_table_viewer(world, monkeypatch, capsys):
     assert grant_table_viewer.main(["--groups", G_R, "--tables", T1, T3, "--apply"]) == 0
     err = capsys.readouterr().err
     assert f"[NOOP] {T1}" in err and f"[GRANT] {T3}" in err
+
+
+# --------------------------------------------------------------------------- #
+# list_table_readers（上线前评估）
+# --------------------------------------------------------------------------- #
+def ltr(world, monkeypatch, tmp_path, *tables):
+    monkeypatch.setattr(list_table_readers, "resolve_auth", fake_auth)
+    out = tmp_path / "readers.csv"
+    code = list_table_readers.main(["--tables", *tables, "-o", str(out)])
+    return code, (read_csv(out) if out.exists() else [])
+
+
+def test_F31_table_readers_four_layers(world, monkeypatch, tmp_path):
+    world.iam_policies["organizations/111"] = [{"role": "roles/bigquery.admin", "members": ["user:org-admin@trip.com"]}]
+    code, rows = ltr(world, monkeypatch, tmp_path, T1)
+    got = {r["email"]: r["source"] for r in rows if r["table"] == T1}
+    assert code == 0
+    assert got["org-admin@trip.com"] == "组织 IAM organizations/111: roles/bigquery.admin"
+    assert got["ext@partner.iam.gserviceaccount.com"] == "项目 IAM trip-prod: roles/bigquery.dataViewer"
+    assert got["vendor@partner.com"] == "数据集 ACL trip-prod.dw: READER"
+    assert got["service-1@gcp-sa-bigquery.iam.gserviceaccount.com"] == "表 IAM: roles/bigquery.dataViewer"
+    assert "jobonly@vendor.com" not in got                           # Job User 读不到数据
+
+
+def test_F32_table_readers_group_one_level(world, monkeypatch, tmp_path, capsys):
+    world.dataset_acl[f"{P}.dw"].append(("READER", "groupByEmail", "partner-team@partner.com"))   # 读不到
+    code, rows = ltr(world, monkeypatch, tmp_path, T1)
+    got = {r["email"]: r for r in rows}
+    assert code == 0
+    assert got["ana@trip.com"]["source"] == "Group 成员: bi@trip.com（该组：项目 IAM trip-prod: roles/bigquery.dataViewer）"
+    assert got["nested@trip.com"]["source"].endswith("（嵌套组，未展开）") and "deep@vendor.com" not in got
+    assert got["partner-team@partner.com"]["principal_type"] == "group" and "未展开" in got["partner-team@partner.com"]["source"]
+    assert "[ERROR]" not in capsys.readouterr().err
+
+
+def test_F33_table_readers_csv_format(world, monkeypatch, tmp_path):
+    world.dataset_acl[f"{P}.dw"].append((None, "view", {"projectId": P, "datasetId": "mart", "tableId": "v"}))
+    code, rows = ltr(world, monkeypatch, tmp_path, T1, T2)
+    assert code == 0 and list(rows[0].keys()) == core.READER_COLUMNS
+    assert {r["table"] for r in rows} == {T1, T2}
+    assert any(r["email"] == f"{P}.mart.v" and r["principal_type"] == "authorizedView" for r in rows)
+
+
+def test_F34_table_readers_read_only_and_skip(world, monkeypatch, tmp_path, capsys):
+    world.not_found_resources.add(f"table_iam:{P}.dw.gone")
+    code, rows = ltr(world, monkeypatch, tmp_path, T1, f"{P}.dw.gone")
+    assert code == 1 and {r["table"] for r in rows} == {T1}
+    assert f"[SKIP] {P}.dw.gone: 表不存在" in capsys.readouterr().err
+    assert world.ddl_log == [] and world.iam_set_log == []

@@ -532,6 +532,26 @@ def group_members_typed(ctx, group_email, reasons=None):
     return out
 
 
+# list_table_readers：展不开的 Group 一律只提示（不影响退出码），按原因分类汇总
+GROUP_REASON_UNREADABLE = "无权读取或不存在（含外部域的 Group）"
+GROUP_REASON_CONFIG = "Cloud Identity API 未在 quota 项目启用，或执行账号不能使用 quota 项目"
+GROUP_REASON_RATE = "限流 / 后端错误，重试用尽"
+GROUP_REASON_OTHER = "其它错误"
+
+
+def describe_group_error(e):
+    """展开 Group 时的异常 -> (原因类别, 详细说明)。"""
+    msg = " ".join(str(e).split())[:200]
+    low = msg.lower()
+    if any(h in low for h in _CONFIG_ERROR_HINTS):
+        return GROUP_REASON_CONFIG, msg
+    if _is_unreadable_group_error(e):
+        return GROUP_REASON_UNREADABLE, f"HTTP {e.resp.status}"
+    if (isinstance(e, HttpError) and e.resp.status in _TRANSIENT_STATUS) or is_rate_limit_error(e):
+        return GROUP_REASON_RATE, msg
+    return GROUP_REASON_OTHER, f"{type(e).__name__}: {msg}"
+
+
 # --------------------------------------------------------------------------- #
 # list_principals：全部使用权威 API（不使用 Cloud Asset，其搜索索引可能漏掉资源）
 # --------------------------------------------------------------------------- #
@@ -651,6 +671,28 @@ def dataset_access(ctx, dataset):
     """数据集 ACL -> [(role, entity_type, entity_id)]（role 为 READER / WRITER / OWNER 或 roles/...）。"""
     p, d = core.parse_dataset(dataset)
     return [(e.role, e.entity_type, e.entity_id) for e in ctx.bq.get_dataset(f"{p}.{d}").access_entries]
+
+
+def dataset_access_entries(ctx, dataset):
+    """数据集 ACL -> [(role, entity_type, entity_id, 是否带条件)]（list_table_readers 用；带 IAM 条件的条目标出）。"""
+    p, d = core.parse_dataset(dataset)
+    return [(e.role, e.entity_type, e.entity_id, bool(getattr(e, "condition", None)))
+            for e in ctx.bq.get_dataset(f"{p}.{d}").access_entries]
+
+
+def role_permissions(ctx, role):
+    """
+    角色包含的权限（list_table_readers 用）：预定义 / 基本角色 roles/...；
+    自定义角色 organizations/<id>/roles/<x>、projects/<p>/roles/<x>（需要 iam.roles.get，组织层 Security Reviewer 已含）。
+    """
+    iam = ctx._build("iam", "v1")
+    if role.startswith("organizations/"):
+        req = iam.organizations().roles().get(name=role)
+    elif role.startswith("projects/"):
+        req = iam.projects().roles().get(name=role)
+    else:
+        req = iam.roles().get(name=role)
+    return set(execute_with_backoff(req, desc=f"get role {role}").get("includedPermissions", []))
 
 
 def dataset_tables(ctx, dataset):

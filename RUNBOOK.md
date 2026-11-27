@@ -6,6 +6,7 @@
 ## 目录
 
 - [阶段 0：准备](#阶段-0准备)
+- [上线前评估（可选）：查看指定表的读者](#上线前评估可选查看指定表的读者)
 - [第 1 步：列出现有 SA 和 user](#第-1-步列出现有-sa-和-user)
 - [第 2 步：把现有 SA 和 user 加入白名单 Group（客户）](#第-2-步把现有-sa-和-user-加入白名单-group客户)
 - [第 3 步：为 Group 授予表的读权限](#第-3-步为-group-授予表的读权限)
@@ -64,6 +65,31 @@ gcloud config set project trip-bq-admin           # 之后所有脚本都不用�
 
 > [!TIP]
 > 每次运行开头都会打印 `[LOG] 日志文件: logs/<脚本名>_<时间戳>.log`（屏幕输出会原样另存到这个文件，便于留档和事后排查）和 `[AUTH] 执行账号: …；quota 项目: …`（SA 跑脚本、通过 gcloud 扮演登录时显示为 `执行账号: <SA>（gcloud 扮演；登录账号 <登录人>）`），先确认这两行再继续。日志默认保存在当前目录的 `logs/`，可用 `--log-dir` 改到别处（需对该目录有写权限）。
+
+---
+
+## 上线前评估（可选）：查看指定表的读者
+
+大规模推广 RLS 之前，先确认目标表现在有哪些人能读数据（只读，不做任何变更；不属于 9 个步骤，随时可以运行）。权限只需 0.2 的第 1、3、4 条（第 2 条的 Groups → Read 可选，用于展开 Group）。
+
+```bash
+python list_table_readers.py --tables trip-prod.ods.orders,trip-prod.ods.users -o readers.csv
+# 表很多时写进单列无表头的 CSV
+python list_table_readers.py --tables tables.csv -o readers.csv
+```
+
+- 输出 `readers.csv`：四列 `table, email, principal_type, source`，每行一个「表 × 主体」。只列**能读表数据**（角色含 `bigquery.tables.getData`）的主体：组织 / 文件夹 / 项目 IAM、数据集 ACL、表 IAM 四层都看；Job User、Metadata Viewer 等读不到数据的不列。
+- `source` 回答「这个人为什么能读这张表」，全部列出不截断，例如：
+  - `项目 IAM trip-prod: roles/bigquery.dataViewer；表 IAM: roles/bigquery.dataEditor`：两条路径都能读；
+  - `Group 成员: bi-team@trip.com（该组：项目 IAM trip-prod: roles/viewer）`：本人没有直接授权，是所在的组在项目上有 Viewer；
+  - `…（带条件）`：带 IAM 条件的授权，脚本不判断条件是否成立，需人工核对。
+- **Group 只展开一层**：嵌套组只列组名（`（嵌套组，未展开）`），需要时客户自行核对组员。
+- **展不开的 Group 只提示、不影响退出码**：`source` 末尾「未展开：原因」。结尾 `[NOTE] N 个 Group 未展开：…` 汇总行要看一眼——原因是「Cloud Identity API 未在 quota 项目启用…」时，说明 0.2 第 1 条没做；大量「无权读取或不存在」且都是本公司域名的组时，多半缺 0.2 第 2 条的 Groups → Read。修正后重跑。
+- `[WARN] 读不到角色 … 的定义`：该自定义角色已按「能读」列出（宁可多列），可在 Console 中核对。结尾汇总若写「其中 N 个是无权读取（HTTP 403）」，多半是缺 0.2 第 3 条的 **Security Reviewer**（含 `iam.roles.get`）——测试环境实测：缺它时组织级自定义角色全部 403，同一张表多列了 9 个主体；补上后重跑即可。
+- `authorizedView` / `authorizedDataset` / `authorizedRoutine` 行：表所在数据集授权了这些视图 / 数据集 / 例程，能查询它们的人可能间接读到数据，需人工判断。
+- 基本角色 Owner / Editor / Viewer 一律按「能读」列出；数据集手工删掉了 `projectReaders` 等特殊组时实际读不到（会多列）。
+- 退出码 1 = 有表不存在（`[SKIP]`）或读取失败（`[ERROR]`），其余结果已写入；修好后重跑。
+- 规模参考：每张表读一次表 IAM，1000 张表约 1 分钟。
 
 ---
 
@@ -328,12 +354,13 @@ python rollback_rls.py --datasets trip-prod.dw --principals group_copilot@trip.c
 | 日志 | 含义 |
 |---|---|
 | `[LOG]` | 运行日志文件位置（内容与屏幕输出完全相同） |
+| `[TABLES]` / `[ANCESTOR]` / `[GROUP]` / `[TABLE]` | list_table_readers：输入的表、项目的上级、Group 展开汇总、每张表的读者数 |
 | `[CREATE]` / `[REPLACE]` / `[NOOP]` | 新建 / 覆盖（打印旧内容）/ 已正确无需改动 |
 | `[DROP]` | rollback 将删除的规则 |
 | `[REMOVE]` | rollback 只从规则里去掉指定主体（原过滤条件与其余主体保留） |
 | `[PRINCIPALS]` | apply_bypass `--principals`：共享规则的完整授权对象名单 |
 | `[SKIP]` | 跳过（附原因） |
-| `[NOTE]` | 提示，不影响退出码（首次设置 RLS、将被全部删除的表、条件表总行数与 status = 1 的行数、没有 status = 1 的行、条件表中的非数组列不作为维度、展不开的外部域 Group、list_principals 扫描期间被删除的表） |
-| `[WARN]` | 数据问题，多数情况退出码 1（登记表冲突 / 表名格式不对、条件表 sa 不规范 / 重复）；条件表列名含特殊字符不影响退出码 |
+| `[NOTE]` | 提示，不影响退出码（首次设置 RLS、将被全部删除的表、条件表总行数与 status = 1 的行数、没有 status = 1 的行、条件表中的非数组列不作为维度、展不开的外部域 Group、list_principals 扫描期间被删除的表；list_table_readers 展不开的 Group、授权视图 / 数据集 / 例程） |
+| `[WARN]` | 数据问题，多数情况退出码 1（登记表冲突 / 表名格式不对、条件表 sa 不规范 / 重复）；条件表列名含特殊字符、list_table_readers 读不到自定义角色定义不影响退出码 |
 | `[ERROR]` | 失败 |
 | `[VERIFY-OK]` / `[VERIFY-FAIL]` | 挂载后验证结果 |

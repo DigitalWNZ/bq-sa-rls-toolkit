@@ -266,6 +266,24 @@ def binding_members(bindings, where):
     return out
 
 
+def _acl_entity(etype, eid):
+    """数据集 ACL 的一个授权对象 -> (值, 类型)；不是主体（特殊组 projectOwners 等、视图 / 例程 / 数据集）返回 None。"""
+    if not isinstance(eid, str) or not eid.strip():
+        return None
+    eid = eid.strip()
+    if etype == "userByEmail":
+        return classify_member(f"user:{eid}")
+    if etype == "groupByEmail":
+        return eid.lower(), "group"
+    if etype == "iamMember":
+        return classify_member(eid)
+    if etype == "domain":
+        return eid.lower(), "domain"
+    if etype == "specialGroup" and eid in ("allUsers", "allAuthenticatedUsers"):
+        return eid, "public"
+    return None
+
+
 def acl_members(entries, where):
     """
     数据集 ACL 条目 [(role, entity_type, entity_id)] -> [(值, 类型, 来源)]；不看角色，全部纳入。
@@ -275,21 +293,7 @@ def acl_members(entries, where):
     """
     out = []
     for role, etype, eid in entries:
-        if not isinstance(eid, str) or not eid.strip():
-            continue
-        eid = eid.strip()
-        if etype == "userByEmail":
-            c = classify_member(f"user:{eid}")
-        elif etype == "groupByEmail":
-            c = (eid.lower(), "group")
-        elif etype == "iamMember":
-            c = classify_member(eid)
-        elif etype == "domain":
-            c = (eid.lower(), "domain")
-        elif etype == "specialGroup" and eid in ("allUsers", "allAuthenticatedUsers"):
-            c = (eid, "public")
-        else:
-            c = None
+        c = _acl_entity(etype, eid)
         if c:
             out.append((c[0], c[1], f"{where}: {role or '?'}"))
     return out
@@ -335,8 +339,13 @@ def _source_rank(s):
 
 
 def format_sources(sources, note=None, limit=SOURCE_MAX):
-    """来源集合 -> 「；」分隔的字符串（按类别、再按字母排序；超过 limit 处只列前 limit 处 +「…共 N 处」；note 附在末尾）。"""
+    """
+    来源集合 -> 「；」分隔的字符串（按类别、再按字母排序；超过 limit 处只列前 limit 处 +「…共 N 处」；note 附在末尾）。
+    limit=None 表示全部列出、不截断（list_table_readers）。
+    """
     items = sorted(set(sources), key=lambda s: (_source_rank(s), s))
+    if limit is None:
+        limit = len(items)
     text = "；".join(items[:limit]) + (f"；…共 {len(items)} 处" if len(items) > limit else "")
     return text + (f"（{note}）" if note else "")
 
@@ -390,6 +399,88 @@ def is_own_domain(email, own_domains):
     """邮箱域名是否属于本组织（own_domains 为小写域名集合；精确匹配，不含子域名）。"""
     d = email_domain(email)
     return bool(d) and d in own_domains
+
+
+# --------------------------------------------------------------------------- #
+# list_table_readers：指定表的读者（角色含 bigquery.tables.getData）
+# --------------------------------------------------------------------------- #
+GET_DATA_PERMISSION = "bigquery.tables.getData"
+# 基本角色：IAM 权限里没有 bigquery.tables.getData，但每个数据集的 ACL 默认带特殊组 projectOwners / projectWriters /
+# projectReaders，项目的 Owner / Editor / Viewer 借此能读表 → 一律按「能读表数据」处理（宁可多列）
+BASIC_ROLES = {"roles/owner", "roles/editor", "roles/viewer"}
+# 数据集旧式 ACL 角色 -> 对应的预定义角色（三者都含 bigquery.tables.getData）
+LEGACY_DATASET_ROLES = {"READER": "roles/bigquery.dataViewer", "WRITER": "roles/bigquery.dataEditor",
+                        "OWNER": "roles/bigquery.dataOwner"}
+READER_COLUMNS = ["table", "email", "principal_type", "source"]
+AUTHORIZED_TYPES = {"授权视图": "authorizedView", "授权数据集": "authorizedDataset", "授权例程": "authorizedRoutine"}
+_READER_TYPE_ORDER = ("serviceAccount", "serviceAgent", "user", "group", "domain", "public", "federated", "deleted",
+                      "authorizedView", "authorizedDataset", "authorizedRoutine")
+
+
+def dataset_role_name(role):
+    """数据集 ACL 的 role 字段（READER / WRITER / OWNER 或 roles/...）-> IAM 角色名。"""
+    return LEGACY_DATASET_ROLES.get(role, role) if role else role
+
+
+def _reader_source(where, role, conditional):
+    return f"{where}: {role or '?'}" + ("（带条件）" if conditional else "")
+
+
+def reader_binding_members(bindings, where, role_ok):
+    """
+    IAM 策略 bindings -> [(值, 类型, 来源)]，只取 role_ok(role) 为真的绑定（角色含 getData）。
+    来源形如「项目 IAM trip-prod: roles/viewer」；带条件的绑定同样纳入并加「（带条件）」（不判断条件是否成立）。
+    """
+    out = []
+    for bd in bindings:
+        role = bd.get("role")
+        if not role or not role_ok(role):
+            continue
+        src = _reader_source(where, role, bd.get("condition"))
+        for m in bd.get("members", []):
+            c = classify_member(m)
+            if c:
+                out.append((c[0], c[1], src))
+    return out
+
+
+def reader_acl_members(entries, where, role_ok):
+    """
+    数据集 ACL 条目 [(role, entity_type, entity_id, 是否带条件)] -> [(值, 类型, 来源)]，只取角色含 getData 的条目。
+    旧式 READER / WRITER / OWNER 先换成对应的预定义角色再判断；来源里保留 ACL 中的原始写法（如 READER）。
+    特殊组 projectOwners / projectWriters / projectReaders 跳过（对应的人已通过 IAM 中的基本角色计入）。
+    """
+    out = []
+    for role, etype, eid, conditional in entries:
+        if not role or not role_ok(dataset_role_name(role)):
+            continue
+        c = _acl_entity(etype, eid)
+        if c:
+            out.append((c[0], c[1], _reader_source(where, role, conditional)))
+    return out
+
+
+def authorized_rows(entries, where):
+    """数据集 ACL 中的授权视图 / 数据集 / 例程 -> [(引用, authorizedView / authorizedDataset / authorizedRoutine, 来源)]。"""
+    refs = authorized_refs([(r, t, i) for r, t, i, *_ in entries])
+    return [(ref, AUTHORIZED_TYPES[kind], f"{where}: {kind}") for kind, ref, _ in refs]
+
+
+def group_member_source(group, group_sources, nested=False):
+    """Group 成员的来源：「Group 成员: g（该组：<该组在这张表上的全部来源>）」，嵌套组再加「（嵌套组，未展开）」。"""
+    return (f"Group 成员: {group}（该组：{format_sources(group_sources, limit=None)}）"
+            + ("（嵌套组，未展开）" if nested else ""))
+
+
+def _reader_type_rank(ptype):
+    return _READER_TYPE_ORDER.index(ptype) if ptype in _READER_TYPE_ORDER else len(_READER_TYPE_ORDER)
+
+
+def build_reader_rows(table, book):
+    """一张表的 PrincipalBook -> CSV 行（READER_COLUMNS；按类型、再按 email 排序；source 全部列出不截断）。"""
+    return [{"table": table, "email": v, "principal_type": book.types[v],
+             "source": format_sources(book.sources.get(v, ()), book.notes.get(v), limit=None)}
+            for v in sorted(book.types, key=lambda x: (_reader_type_rank(book.types[x]), x))]
 
 
 # --------------------------------------------------------------------------- #
