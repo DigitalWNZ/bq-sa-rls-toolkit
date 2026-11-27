@@ -669,6 +669,19 @@ def project_datasets(ctx, project):
 
 # 数据集 ACL 条目中表示授权对象的键（REST access[] 每项除 role / condition 外恰有其一）
 _ACL_ENTITY_KEYS = ("userByEmail", "groupByEmail", "iamMember", "domain", "specialGroup", "view", "routine", "dataset")
+_unknown_acl_keys_noted = set()           # 已提示过的不认识的授权类型（每种只提示一次）
+_unknown_acl_lock = threading.Lock()
+
+
+def _note_unknown_acl_keys(dataset, entry):
+    """ACL 条目里没有任何已知授权类型：每种不认识的键名只打一次 [NOTE]（可能是 BigQuery 新增的类型）。"""
+    keys = sorted(k for k in entry if k not in ("role", "condition"))
+    with _unknown_acl_lock:
+        new = [k for k in keys if k not in _unknown_acl_keys_noted]
+        _unknown_acl_keys_noted.update(new)
+    if new:
+        log(f"[NOTE] 数据集 {dataset} 的 ACL 中有不认识的授权类型 {', '.join(new)}，已跳过"
+            "（可能是 BigQuery 新增的类型，请人工核对；同一类型只提示一次）")
 
 
 def dataset_access_entries(ctx, dataset):
@@ -685,8 +698,10 @@ def dataset_access_entries(ctx, dataset):
     out = []
     for a in resp.get("access", []):
         etype = next((k for k in _ACL_ENTITY_KEYS if k in a), None)
-        if etype:                                       # 不认识的字段（将来新增的类型）跳过
+        if etype:
             out.append((a.get("role"), etype, a[etype], bool(a.get("condition"))))
+        else:                                           # 不认识的类型（将来新增）：跳过并提示一次
+            _note_unknown_acl_keys(dataset, a)
     return out
 
 

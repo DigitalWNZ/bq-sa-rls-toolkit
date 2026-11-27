@@ -604,8 +604,9 @@ class _FakeBqApi:
 
 
 class TestDatasetAccessRest:
-    def test_tr_r_01_rest_v3_parsed_with_all_entity_types(self):
+    def test_tr_r_01_rest_v3_parsed_with_all_entity_types(self, capsys):
         real_ops = ops                                           # 本用例不用 world fixture：gcp_ops 是真实实现
+        real_ops._unknown_acl_keys_noted.clear()
         resp = {"access": [
             {"role": "READER", "specialGroup": "projectReaders"},
             {"role": "WRITER", "userByEmail": "etl@p.iam.gserviceaccount.com"},
@@ -636,6 +637,9 @@ class TestDatasetAccessRest:
         # 授权视图 / 例程 / 数据集仍能从新格式拿到引用
         assert core.authorized_refs(out) == [("授权视图", "p.d.v", "p"), ("授权例程", "p.d.r", "p"), ("授权数据集", "p.e", "p")]
         assert real_ops.dataset_access(C(), "p.d") == out              # list_principals 共用
+        # 不认识的授权类型：跳过，[NOTE] 报出键名，同一类型只提示一次（两次读取共一行）
+        err = capsys.readouterr().err
+        assert err.count("[NOTE] 数据集 p.d 的 ACL 中有不认识的授权类型 someFutureKey，已跳过") == 1
 
 
 class _FakeIam:

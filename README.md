@@ -452,7 +452,7 @@ python grant_table_viewer.py --groups groups.csv --datasets trip-prod.dw --apply
 | **已删除**（删除后 7 天内仍可读到，`deleted = true`）或**不存在**（404）的自定义角色 | **不算**：绑定到它的授权不生效（7 天内恢复会重新生效）；`[NOTE]` 提示，其成员不列入 |
 | **读不到定义**的自定义角色（403 无权读取，多半缺 `iam.roles.get`；或限流重试用尽等其它原因） | 按「能读」处理（宁可多列），`[WARN]` 提示，`source` 末尾标「（角色定义读不到，按能读列出）」，不影响退出码。测试环境实测：缺组织层 Security Reviewer 时同一张表多列了 9 个主体 |
 | 基本角色 Owner / Editor / Viewer | 按「能读」处理：IAM 权限里没有 getData，但数据集 ACL 默认带特殊组 `projectOwners` / `projectWriters` / `projectReaders`，借此能读表。**数据集手工删掉了这些特殊组时会多列** |
-| 数据集旧式 ACL 的 READER / WRITER / OWNER | 等同 Data Viewer / Data Editor / Data Owner |
+| 数据集旧式 ACL 的 READER / WRITER / OWNER | 等同 Data Viewer / Data Editor / Data Owner。在数据集上授予的预定义 Data Viewer / Data Editor / Data Owner，读回来也显示为这三个名字（含带条件的授权，实测），所以 `source` 里看到的是 `READER` 等，与 Console 中显示的角色名不同 |
 
 带条件的授权同样列出，`source` 标「（带条件）」（**不判断条件是否成立**）；数据集 ACL 用 REST `datasets.get?accessPolicyVersion=3` 读取，否则 BigQuery 会把带条件的条目返回为 `<角色>_withcond_<hash>`（万一仍读到这种写法，脚本会还原成原始角色并标注）。非具体账号照样写入：`domain` / `public` / `federated` / `deleted`（同 list_principals）。
 

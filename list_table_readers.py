@@ -13,7 +13,8 @@
     source 末尾标「（角色定义读不到，按能读列出）」。
   - 基本角色 Owner / Editor / Viewer：IAM 权限里没有 getData，但数据集 ACL 默认带特殊组 projectOwners / projectWriters /
     projectReaders，借此能读表 → 一律按「能读」处理（数据集手工删掉了这些特殊组时会多列）。
-  - 数据集旧式 ACL 的 READER / WRITER / OWNER：等同 dataViewer / dataEditor / dataOwner。
+  - 数据集旧式 ACL 的 READER / WRITER / OWNER：等同 dataViewer / dataEditor / dataOwner（数据集上授予的这三个预定义角色，
+    读回来也显示为 READER / WRITER / OWNER）。
 
 扫描的四层授权（授在上层的角色继承到表）:
   1. 组织 / 文件夹 IAM：用 getAncestry 找到表所在项目的全部上级
